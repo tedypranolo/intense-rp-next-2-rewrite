@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+from ui.core.brand import BrandColors
+
+
+class RedirectCard(QFrame):
+    """
+    A settings-friendly redirect card: title + description + CTA button.
+    """
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        title: str,
+        description: str,
+        button_text: str,
+        docs_url: str = None,
+        docs_handler=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("redirectCard")
+        self._docs_url = str(docs_url or "").strip()
+        self._title = str(title or "")
+        self._description = str(description or "")
+        self.setStyleSheet(
+            f"""
+            QFrame#redirectCard {{
+                background-color: {BrandColors.SIDEBAR_BG};
+                border: 2px solid {BrandColors.ACCENT};
+                border-radius: 10px;
+            }}
+            """
+        )
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(14)
+
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(4)
+
+        title_row = QWidget()
+        title_row.setStyleSheet("background-color: transparent;")
+        title_row_layout = QHBoxLayout(title_row)
+        title_row_layout.setContentsMargins(0, 0, 0, 0)
+        title_row_layout.setSpacing(6)
+
+        title_label = QLabel(str(title or ""))
+        title_label.setStyleSheet(
+            f"""
+            font-size: {BrandColors.FONT_SIZE_LARGE};
+            font-weight: 700;
+            color: {BrandColors.TEXT_PRIMARY};
+            background-color: transparent;
+            """
+        )
+        title_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        title_row_layout.addWidget(title_label, 0, Qt.AlignVCenter)
+
+        title_row_layout.addStretch(1)
+        left.addWidget(title_row)
+
+        desc_label = QLabel(str(description or ""))
+        desc_label.setWordWrap(True)
+        desc_label.setStyleSheet(
+            f"""
+            font-size: {BrandColors.FONT_SIZE_SMALL};
+            color: {BrandColors.TEXT_SECONDARY};
+            background-color: transparent;
+            """
+        )
+        desc_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        left.addWidget(desc_label)
+
+        layout.addLayout(left, 1)
+
+        self.button = QPushButton(str(button_text or "Open"))
+        self.button.setCursor(Qt.PointingHandCursor)
+        self.button.setIconSize(QSize(16, 16))
+        self.button.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {BrandColors.ACCENT};
+                color: {BrandColors.TEXT_PRIMARY};
+                border: none;
+                padding: 10px 16px;
+                border-radius: 6px;
+                font-size: {BrandColors.FONT_SIZE_REGULAR};
+                font-weight: 700;
+            }}
+            QPushButton:hover {{
+                background-color: #4a80e0;
+            }}
+            QPushButton:pressed {{
+                background-color: {BrandColors.CATEGORY_ACTIVE_BG};
+            }}
+            """
+        )
+        self.button.clicked.connect(self.clicked.emit)
+        layout.addWidget(self.button, 0, Qt.AlignVCenter)
+        self._tag_info_widget(self)
+        self._tag_info_widget(title_label)
+        self._tag_info_widget(desc_label)
+        self._tag_info_widget(self.button)
+
+    def _tag_info_widget(self, widget) -> None:
+        if widget is None:
+            return
+        widget.setProperty("settingInfoTitle", self._title)
+        widget.setProperty("settingInfoBody", self._description)
+        if self._docs_url:
+            widget.setProperty("docsUrl", self._docs_url)
+
+    def set_help_focus_visible(self, _visible: bool) -> None:
+        return
+
+    def set_dirty(self, _dirty: bool) -> None:
+        return

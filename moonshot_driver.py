@@ -1,0 +1,2650 @@
+import asyncio
+import json
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional, Union
+from urllib.parse import urlsplit
+
+import httpx
+from dotenv import load_dotenv
+
+from drivers.base_driver import BaseDriver
+from drivers.providers import DriverProvider
+from drivers.shared_utils import (
+    COMMON_REQUEST_MACRO_ACTIONS,
+    clear_clean_regeneration_cache,
+    extract_macro_overrides,
+    find_multi_slot_cache_entry,
+    format_request_messages,
+    read_clean_regeneration_state,
+    read_multi_slot_cache_payload,
+    remove_multi_slot_cache_entry,
+    strip_macros_from_messages,
+    upsert_multi_slot_cache_entry,
+    write_clean_regeneration_state,
+)
+from utils.cache_manager import CacheManager
+from utils.logger import Logger
+from utils.model_ids import MODE_CHAT, MODE_REASONER, resolve_behavior_mode
+
+load_dotenv()
+
+
+class MoonshotDriver(BaseDriver):
+    CHAT_ROUTE_GLOB = "**/apiv2/kimi.gateway.chat.v1.ChatService/Chat*"
+    REGEN_ROUTE_GLOB = "**/apiv2/kimi.gateway.chat.v1.ChatService/RegenerateMessage*"
+    USER_SETTINGS_ROUTE_GLOB = "**/apiv2/kimi.usersetting.v1.UserSettingService/GetUserSetting*"
+    USER_SETTINGS_UPDATE_URL = "https://www.kimi.com/apiv2/kimi.usersetting.v1.UserSettingService/UpdateUserSetting"
+    AUTH_HOST_MARKER = "accounts.google.com"
+    MEMORY_DISABLE_UPDATE_PAYLOAD = {
+        "user_setting": {"memory": {}},
+        "update_mask": "memory.useSemanticMemory",
+    }
+    SETTINGS_REQUEST_HEADER_ALLOWLIST = {
+        "authorization",
+        "accept",
+        "accept-language",
+        "dnt",
+        "x-language",
+        "x-msh-device-id",
+        "x-msh-platform",
+        "x-msh-session-id",
+        "x-msh-version",
+        "x-traffic-id",
+    }
+    CONNECT_MAX_FRAME_BYTES = 8 * 1024 * 1024
+    MODEL_INSTANT = "K2.6 Instant"
+    MODEL_THINKING = "K2.6 Thinking"
+    MODEL_CHAT_API = "moonshot-chat"
+    MODEL_REASONER_API = "moonshot-reasoner"
+    INTERCEPT_FIRST_CHUNK_TIMEOUT_S = 45.0
+    INTERCEPT_IDLE_TIMEOUT_S = 75.0
+    AUTH_STATE_SETTLE_TIMEOUT_MS = 12000
+    AUTH_STATE_STABLE_SIGNED_OUT_MS = 1800
+    GOOGLE_AUTO_LOGIN_TIMEOUT_MS = 20000
+    LOGIN_LABEL_ALIASES = {"log in", "login", "sign in", "signin"}
+    LEGACY_PLACEHOLDER_EMAILS = {"test1@notanemail.notanemail"}
+    GOOGLE_EMAIL_SELECTORS = [
+        "input#identifierId",
+        "input[type='email']",
+        "input[autocomplete='username']",
+        "input[name='identifier']",
+    ]
+    GOOGLE_PASSWORD_SELECTORS = [
+        "input[type='password']",
+        "input[name='Passwd']",
+        "input[autocomplete='current-password']",
+    ]
+    GOOGLE_CONTINUE_SELECTORS = [
+        "button:has-text('Continue')",
+        "[role='button']:has-text('Continue')",
+        "div[role='button']:has-text('Continue')",
+        "button:has-text('Continue as')",
+        "[role='button']:has-text('Continue as')",
+        "button:has-text('Allow')",
+        "[role='button']:has-text('Allow')",
+    ]
+    GOOGLE_BUTTON_FALLBACK_SELECTOR = "button.VfPpkd-LgbsSe, div[role='button'].VfPpkd-LgbsSe"
+    def __init__(self, config_manager):
+        super().__init__(config_manager=config_manager, provider=DriverProvider.MOONSHOT)
+        self.cache_manager = CacheManager()
+
+        self.last_document_lang: Optional[str] = None
+        self.ui_language_ok: Optional[bool] = None
+        self._non_english_ui_warned = False
+        self._non_english_ui_warned_lang: Optional[str] = None
+
+        self.current_model = None
+        self.current_send_deepthink = None
+        self.thinking_active = False
+
+        self.clean_regen_message_cache_key = "moonshot_last_message.txt"
+        self.clean_regen_state_cache_key = "moonshot_last_message_state.json"
+        self.multi_slot_cache_key = "moonshot_multi_slot_cache.json"
+
+        self._connect_buffer = bytearray()
+        self._search_and_think_warned = False
+        self._degrade_notice_logged = False
+        self._memory_settings_disable_lock = asyncio.Lock()
+        self._memory_settings_last_attempt_ts: float = 0.0
+        self._last_followup_request_headers: Dict[str, str] = {}
+
+    def get_start_url(self) -> str:
+        return "https://www.kimi.com/"
+
+    async def before_initial_navigation(self) -> None:
+        if not self.page:
+            return
+
+        async def handle_user_settings_route(route):
+            request = route.request
+            try:
+                method = str(request.method or "").upper()
+            except Exception:
+                method = ""
+
+            if method != "POST":
+                await route.continue_()
+                return
+
+            request_headers: Dict[str, str] = {}
+            request_body: bytes | None = None
+            request_url = ""
+            try:
+                request_url = str(request.url or "")
+                request_headers = await request.all_headers()
+                request_body = self._extract_request_body_bytes(request)
+                response = await route.fetch()
+                body = await response.body()
+            except Exception as e:
+                Logger.debug(f"Moonshot: failed to inspect user settings response: {e}")
+                await route.continue_()
+                return
+
+            try:
+                await route.fulfill(response=response, body=body)
+            except Exception as e:
+                Logger.warning(f"Moonshot: failed to fulfill user settings route: {e}")
+                return
+
+            try:
+                await self._maybe_disable_memory_from_settings_body(
+                    body,
+                    request_headers,
+                    {
+                        "url": request_url,
+                        "method": method,
+                        "body": request_body,
+                    },
+                )
+            except Exception as e:
+                Logger.debug(f"Moonshot: memory guardrail failed while reading settings response: {e}")
+
+        await self.page.route(self.USER_SETTINGS_ROUTE_GLOB, handle_user_settings_route)
+
+    async def after_start(self, status_callback: Optional[Callable[[str], None]] = None) -> None:
+        await self.check_ui_language(status_callback=status_callback)
+        clear_clean_regeneration_cache(
+            self.cache_manager,
+            self.clean_regen_message_cache_key,
+            self.clean_regen_state_cache_key,
+        )
+        try:
+            await self._remember_send_control_signature(self.page.locator("div.send-button-container"))
+        except Exception:
+            pass
+        try:
+            await self._dismiss_common_notice_dialog()
+        except Exception as e:
+            Logger.debug(f"Moonshot: common notice dialog check failed: {e}")
+
+    async def _dismiss_common_notice_dialog(self) -> bool:
+        if not self.page:
+            return False
+
+        # Kimi can throw a generic notice modal on startup that blocks all clicks
+        # until its plain-styled dismiss button is pressed.
+        await asyncio.sleep(0.4)
+
+        dialog = await self._find_first_visible(
+            ["div.content.common-notice-dialog"],
+            timeout_ms=1200,
+            poll_interval_s=0.1,
+        )
+        if dialog is None:
+            return False
+
+        try:
+            close_button = dialog.locator("button.kimi-button.plain").first
+            if await close_button.count() == 0:
+                Logger.warning("Moonshot: common notice dialog was visible, but no plain close button was found.")
+                return False
+            await close_button.click(timeout=2000)
+            Logger.info("Moonshot: dismissed startup common notice dialog.")
+            return True
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to dismiss startup common notice dialog: {e}")
+            return False
+
+    def _ece_requires_auto_login(self) -> bool:
+        return True
+
+    @staticmethod
+    def _flag_is_true(value: Any) -> bool:
+        if value is True:
+            return True
+        if value is False or value is None:
+            return False
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on", "enabled"}
+        return False
+
+    @classmethod
+    def _memory_is_enabled(cls, memory: Any) -> bool:
+        if not isinstance(memory, dict):
+            return False
+        return cls._flag_is_true(memory.get("useSemanticMemory")) or cls._flag_is_true(
+            memory.get("useEpisodicMemory")
+        )
+
+    @classmethod
+    def _build_settings_request_headers(cls, source_headers: Any) -> Dict[str, str]:
+        if not isinstance(source_headers, dict):
+            return {}
+
+        forwarded: Dict[str, str] = {}
+        for key, value in source_headers.items():
+            try:
+                name = str(key or "").strip().lower()
+                text = str(value or "").strip()
+            except Exception:
+                continue
+            if not name or not text:
+                continue
+            if name in cls.SETTINGS_REQUEST_HEADER_ALLOWLIST:
+                forwarded[name] = text
+        return forwarded
+
+    @staticmethod
+    def _decode_request_body_text(body: bytes | None) -> str | None:
+        if not body:
+            return None
+        try:
+            return body.decode("utf-8")
+        except Exception:
+            decoded = body.decode("utf-8", errors="ignore")
+            return decoded or None
+
+    async def _maybe_disable_memory_from_settings_body(
+        self,
+        body: bytes,
+        source_headers: Any = None,
+        refresh_request: Any = None,
+    ) -> bool:
+        try:
+            decoded = body.decode("utf-8", errors="ignore")
+            payload = json.loads(decoded)
+        except Exception as e:
+            Logger.debug(f"Moonshot: could not parse user settings response: {e}")
+            return False
+
+        if not isinstance(payload, dict):
+            Logger.debug("Moonshot: user settings response was not a JSON object.")
+            return False
+
+        user_setting = payload.get("userSetting")
+        if not isinstance(user_setting, dict):
+            Logger.debug("Moonshot: user settings response did not contain a userSetting object.")
+            return False
+
+        memory = user_setting.get("memory")
+        if not isinstance(memory, dict):
+            Logger.debug("Moonshot: user settings response did not contain a memory section.")
+            return False
+
+        if not self._memory_is_enabled(memory):
+            Logger.debug("Moonshot: memory already looks disabled.")
+            return False
+
+        now = time.time()
+        last_attempt = float(getattr(self, "_memory_settings_last_attempt_ts", 0.0) or 0.0)
+        if (now - last_attempt) < 15.0:
+            Logger.debug("Moonshot: memory auto-disable was already attempted recently. Skipping duplicate request.")
+            return False
+
+        async with self._memory_settings_disable_lock:
+            now = time.time()
+            last_attempt = float(getattr(self, "_memory_settings_last_attempt_ts", 0.0) or 0.0)
+            if (now - last_attempt) < 15.0:
+                return False
+            self._memory_settings_last_attempt_ts = now
+
+            if not self.page:
+                return False
+
+            forwarded_headers = self._build_settings_request_headers(source_headers)
+            if "authorization" not in forwarded_headers:
+                Logger.warning("Moonshot: memory is enabled, but no Authorization header was found on GetUserSetting.")
+                return False
+
+            refresh_args = None
+            if isinstance(refresh_request, dict):
+                refresh_url = str(refresh_request.get("url") or "").strip()
+                refresh_method = str(refresh_request.get("method") or "POST").strip().upper() or "POST"
+                refresh_body = self._decode_request_body_text(refresh_request.get("body"))
+                if refresh_url:
+                    refresh_args = {
+                        "url": refresh_url,
+                        "method": refresh_method,
+                        "headers": dict(forwarded_headers),
+                        "body": refresh_body,
+                    }
+
+            Logger.info("Moonshot: Kimi memory is enabled. Disabling it from the browser context...")
+
+            try:
+                result = await self.page.evaluate(
+                    """async (args) => {
+                        const runRequest = async (request) => {
+                            const out = { ok: false, status: 0, text: "" };
+                            try {
+                                const resp = await fetch(request.url, {
+                                    method: request.method || "POST",
+                                    credentials: "include",
+                                    referrer: request.referrer || "https://www.kimi.com/settings",
+                                    headers: {
+                                        ...(request.headers || {}),
+                                        "content-type": "application/json",
+                                    },
+                                    body: request.body ?? undefined,
+                                });
+                                out.ok = !!resp.ok;
+                                out.status = resp.status || 0;
+                                try {
+                                    out.text = await resp.text();
+                                } catch (e) {
+                                    out.text = "";
+                                }
+                            } catch (e) {
+                                out.error = String(e);
+                            }
+                            return out;
+                        };
+
+                        const out = await runRequest({
+                            url: args.url,
+                            method: "POST",
+                            headers: args.headers,
+                            body: JSON.stringify(args.body),
+                        });
+
+                        if (out.ok && args.refresh) {
+                            await new Promise((resolve) => setTimeout(resolve, 200));
+                            out.refresh = await runRequest(args.refresh);
+                        }
+
+                        return out;
+                    }""",
+                    {
+                        "url": self.USER_SETTINGS_UPDATE_URL,
+                        "body": self.MEMORY_DISABLE_UPDATE_PAYLOAD,
+                        "headers": forwarded_headers,
+                        "refresh": refresh_args,
+                    },
+                )
+            except Exception as e:
+                Logger.warning(f"Moonshot: failed to disable Kimi memory from browser context: {e}")
+                return False
+
+            if isinstance(result, dict) and result.get("ok") is True:
+                refresh_result = result.get("refresh")
+                if isinstance(refresh_result, dict):
+                    if refresh_result.get("ok") is True:
+                        Logger.debug("Moonshot: refreshed Kimi settings after disabling memory.")
+                    else:
+                        try:
+                            refresh_status = int(refresh_result.get("status") or 0)
+                        except Exception:
+                            refresh_status = 0
+                        refresh_detail = str(
+                            refresh_result.get("error") or refresh_result.get("text") or ""
+                        ).strip()
+                        if refresh_detail:
+                            Logger.warning(
+                                f"Moonshot: memory was disabled, but settings refresh failed (status={refresh_status}): "
+                                f"{refresh_detail[:200]}"
+                            )
+                        else:
+                            Logger.warning(
+                                f"Moonshot: memory was disabled, but settings refresh failed (status={refresh_status})."
+                            )
+                Logger.success("Moonshot: disabled Kimi memory.")
+                return True
+
+            status = 0
+            detail = ""
+            if isinstance(result, dict):
+                try:
+                    status = int(result.get("status") or 0)
+                except Exception:
+                    status = 0
+
+                error = str(result.get("error") or "").strip()
+                if error:
+                    detail = error
+                else:
+                    text = str(result.get("text") or "").strip()
+                    if text:
+                        detail = text[:200]
+
+            if detail:
+                Logger.warning(f"Moonshot: failed to disable Kimi memory (status={status}): {detail}")
+            else:
+                Logger.warning(f"Moonshot: failed to disable Kimi memory (status={status}).")
+            return False
+
+    @staticmethod
+    def _normalize_text(value: str) -> str:
+        return re.sub(r"\s+", " ", str(value or "")).strip().lower()
+
+    async def _read_user_name(self) -> str:
+        if not self.page:
+            return ""
+
+        selectors = [
+            "aside.sidebar span.user-name",
+            "div.user-info-container span.user-name",
+            "span.user-name",
+        ]
+
+        for selector in selectors:
+            try:
+                locator = self.page.locator(selector)
+                if await locator.count() == 0:
+                    continue
+                text = (await locator.first.inner_text() or "").strip()
+                if text:
+                    return text
+            except Exception:
+                continue
+
+        return ""
+
+    def _classify_user_name(self, user_name: str) -> str:
+        normalized = self._normalize_text(user_name)
+        if not normalized:
+            return "unknown"
+        if normalized in self.LOGIN_LABEL_ALIASES:
+            return "signed_out"
+        return "signed_in"
+
+    async def _login_modal_visible(self) -> bool:
+        if not self.page:
+            return False
+
+        modal = await self._find_first_visible(
+            [
+                "div.login-modal-content",
+                "div.login-modal-content div.google-login-btn",
+                "div.google-login-btn",
+            ],
+            timeout_ms=0,
+        )
+        return modal is not None
+
+    async def _read_auth_state(self) -> str:
+        if await self._login_modal_visible():
+            return "signed_out"
+        return self._classify_user_name(await self._read_user_name())
+
+    async def _is_logged_in(self) -> bool:
+        return (await self._read_auth_state()) == "signed_in"
+
+    async def _wait_for_auth_state(
+        self,
+        timeout_ms: int = 0,
+        stable_signed_out_ms: int | None = None,
+    ) -> str:
+        timeout_s = 0.0 if timeout_ms <= 0 else (float(timeout_ms) / 1000.0)
+        deadline = time.monotonic() + timeout_s if timeout_s > 0.0 else None
+        stable_signed_out_s = max(
+            0.0,
+            float(
+                self.AUTH_STATE_STABLE_SIGNED_OUT_MS
+                if stable_signed_out_ms is None
+                else stable_signed_out_ms
+            )
+            / 1000.0,
+        )
+        signed_out_since: float | None = None
+        last_state = "unknown"
+
+        while True:
+            state = await self._read_auth_state()
+            last_state = state
+
+            if state == "signed_in":
+                return state
+
+            if state == "signed_out":
+                now = time.monotonic()
+                if signed_out_since is None:
+                    signed_out_since = now
+                if stable_signed_out_s <= 0.0 or (now - signed_out_since) >= stable_signed_out_s:
+                    return state
+            else:
+                signed_out_since = None
+
+            if deadline is not None and time.monotonic() >= deadline:
+                return last_state
+
+            await asyncio.sleep(0.25)
+
+    async def _wait_until_logged_in(self, timeout_ms: int = 0) -> bool:
+        start = time.time()
+        timeout_s = 0.0 if timeout_ms <= 0 else (timeout_ms / 1000.0)
+
+        while True:
+            if await self._is_logged_in():
+                return True
+            if timeout_s > 0.0 and (time.time() - start) >= timeout_s:
+                return False
+            await asyncio.sleep(0.5)
+
+    async def _human_delay(self, delay_s: float = 0.8) -> None:
+        await asyncio.sleep(max(0.0, float(delay_s)))
+
+    async def _find_first_visible_on_page(
+        self,
+        target_page,
+        selectors: List[str],
+        timeout_ms: int = 0,
+        poll_interval_s: float = 0.15,
+    ):
+        if not target_page:
+            return None
+
+        deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            try:
+                if target_page.is_closed():
+                    return None
+            except Exception:
+                pass
+
+            for selector in selectors:
+                locator = target_page.locator(selector)
+                try:
+                    count = await locator.count()
+                except Exception:
+                    count = 0
+                for idx in range(min(count, 10)):
+                    item = locator.nth(idx)
+                    try:
+                        if await item.is_visible():
+                            return item
+                    except Exception:
+                        continue
+
+            if timeout_ms <= 0 or time.time() >= deadline:
+                return None
+
+            await asyncio.sleep(max(0.05, float(poll_interval_s)))
+
+    async def _find_google_auth_page(self):
+        candidates = []
+        if self.page:
+            candidates.append(self.page)
+
+        context = getattr(self, "context", None)
+        if context:
+            try:
+                for candidate in context.pages:
+                    if candidate not in candidates:
+                        candidates.append(candidate)
+            except Exception:
+                pass
+
+        for candidate in candidates:
+            try:
+                if candidate.is_closed():
+                    continue
+            except Exception:
+                pass
+
+            try:
+                current_url = str(candidate.url or "")
+            except Exception:
+                current_url = ""
+
+            if self.AUTH_HOST_MARKER in current_url:
+                return candidate
+
+            auth_field = await self._find_first_visible_on_page(
+                candidate,
+                self.GOOGLE_EMAIL_SELECTORS + self.GOOGLE_PASSWORD_SELECTORS,
+                timeout_ms=0,
+            )
+            if auth_field is not None:
+                return candidate
+
+        return None
+
+    async def _wait_for_google_auth_page(self, timeout_ms: int = 15000):
+        deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            auth_page = await self._find_google_auth_page()
+            if auth_page is not None:
+                return auth_page
+            if timeout_ms <= 0 or time.time() >= deadline:
+                return None
+            await asyncio.sleep(0.25)
+
+    @classmethod
+    def _is_legacy_placeholder_pair(cls, email: str, password: str) -> bool:
+        normalized_email = str(email or "").strip().lower()
+        if normalized_email in cls.LEGACY_PLACEHOLDER_EMAILS:
+            return True
+
+        normalized_password = str(password or "").strip()
+        if (
+            normalized_email.endswith("@notanemail.notanemail")
+            and len(normalized_password) >= 20
+            and normalized_password.isalnum()
+        ):
+            return True
+
+        return False
+
+    async def _enter_google_login_value_on_page(self, target_page, selectors: List[str], value: str) -> bool:
+        field = await self._find_first_visible_on_page(target_page, selectors, timeout_ms=15000)
+        if field is None:
+            return False
+
+        try:
+            await target_page.bring_to_front()
+        except Exception:
+            pass
+
+        try:
+            await field.click(timeout=3000)
+        except Exception:
+            pass
+
+        await self._human_delay(0.55)
+
+        try:
+            await target_page.keyboard.press("Control+A")
+        except Exception:
+            pass
+        try:
+            await target_page.keyboard.press("Backspace")
+        except Exception:
+            pass
+
+        try:
+            await target_page.keyboard.insert_text(str(value or ""))
+        except Exception:
+            try:
+                await field.fill(str(value or ""))
+            except Exception:
+                return False
+
+        await self._human_delay(0.75)
+
+        try:
+            await target_page.keyboard.press("Enter")
+        except Exception:
+            return False
+
+        return True
+
+    async def _click_locator_with_enter_fallback(self, target_page, locator) -> bool:
+        try:
+            await target_page.bring_to_front()
+        except Exception:
+            pass
+
+        try:
+            await locator.click(timeout=3000)
+            return True
+        except Exception:
+            pass
+
+        try:
+            await locator.focus()
+        except Exception:
+            pass
+
+        try:
+            await locator.press("Enter", timeout=3000)
+            return True
+        except Exception:
+            pass
+
+        try:
+            await locator.evaluate(
+                "(el) => { if (el && typeof el.click === 'function') { el.click(); return true; } return false; }"
+            )
+            return True
+        except Exception:
+            return False
+
+    async def _read_locator_text(self, locator) -> str:
+        try:
+            return str(await locator.inner_text() or "").strip()
+        except Exception:
+            pass
+
+        try:
+            return str(await locator.text_content() or "").strip()
+        except Exception:
+            pass
+
+        try:
+            return str(await locator.get_attribute("aria-label") or "").strip()
+        except Exception:
+            return ""
+
+    async def _google_continue_step_visible(self, target_page) -> bool:
+        try:
+            body_text = await target_page.locator("body").inner_text()
+        except Exception:
+            body_text = ""
+
+        normalized = self._normalize_text(body_text)
+        return any(
+            phrase in normalized
+            for phrase in (
+                "sign in to",
+                "continue to",
+                "wants to access",
+                "wants additional access",
+                "continue as",
+            )
+        )
+
+    async def _find_google_continue_button(self, target_page):
+        direct = await self._find_first_visible_on_page(target_page, self.GOOGLE_CONTINUE_SELECTORS, timeout_ms=0)
+        if direct is not None:
+            return direct
+
+        candidates = target_page.locator("button, [role='button']")
+        try:
+            count = await candidates.count()
+        except Exception:
+            count = 0
+
+        for idx in range(min(count, 25)):
+            candidate = candidates.nth(idx)
+            try:
+                if not await candidate.is_visible():
+                    continue
+            except Exception:
+                continue
+
+            label = self._normalize_text(await self._read_locator_text(candidate))
+            if not label:
+                continue
+            if any(token in label for token in ("continue", "continue as", "allow")):
+                if "cancel" in label or "back" in label:
+                    continue
+                return candidate
+
+        if not await self._google_continue_step_visible(target_page):
+            return None
+
+        google_buttons = target_page.locator(self.GOOGLE_BUTTON_FALLBACK_SELECTOR)
+        try:
+            google_count = await google_buttons.count()
+        except Exception:
+            google_count = 0
+
+        visible_buttons = []
+        for idx in range(min(google_count, 10)):
+            candidate = google_buttons.nth(idx)
+            try:
+                if await candidate.is_visible():
+                    visible_buttons.append(candidate)
+            except Exception:
+                continue
+
+        if len(visible_buttons) >= 2:
+            return visible_buttons[1]
+        if visible_buttons:
+            return visible_buttons[0]
+        return None
+
+    async def _click_google_continue_if_present(self, target_page) -> bool:
+        button = await self._find_google_continue_button(target_page)
+        if button is None:
+            return False
+
+        label = self._normalize_text(await self._read_locator_text(button))
+        if label and ("cancel" in label or "back" in label):
+            return False
+
+        clicked = await self._click_locator_with_enter_fallback(target_page, button)
+        if clicked:
+            Logger.info("Moonshot: handled Google Continue/consent step.")
+            await self._human_delay(0.9)
+        return clicked
+
+    async def _perform_google_auto_login(self, email: str, password: str):
+        popup = await self._click_google_login_and_get_popup()
+        auth_page = popup
+        if auth_page is None:
+            auth_page = await self._wait_for_google_auth_page(timeout_ms=12000)
+        if auth_page is None:
+            return False, popup
+
+        try:
+            await auth_page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+
+        email_entered = False
+        password_entered = False
+        continue_clicked = False
+        deadline = time.time() + 45.0
+
+        while time.time() < deadline:
+            if await self._is_logged_in():
+                return True, popup
+
+            try:
+                if auth_page.is_closed():
+                    break
+            except Exception:
+                pass
+
+            email_field = await self._find_first_visible_on_page(auth_page, self.GOOGLE_EMAIL_SELECTORS, timeout_ms=0)
+            if email_field is not None and (not email_entered):
+                email_entered = await self._enter_google_login_value_on_page(auth_page, self.GOOGLE_EMAIL_SELECTORS, email)
+                if email_entered:
+                    await self._human_delay(1.0)
+                    continue
+
+            password_field = await self._find_first_visible_on_page(auth_page, self.GOOGLE_PASSWORD_SELECTORS, timeout_ms=0)
+            if password_field is not None and (not password_entered):
+                password_entered = await self._enter_google_login_value_on_page(
+                    auth_page,
+                    self.GOOGLE_PASSWORD_SELECTORS,
+                    password,
+                )
+                if password_entered:
+                    await self._human_delay(1.0)
+                    continue
+
+            if await self._click_google_continue_if_present(auth_page):
+                continue_clicked = True
+                continue
+
+            await asyncio.sleep(0.25)
+
+        if await self._is_logged_in():
+            return True, popup
+
+        if email_entered or password_entered or continue_clicked:
+            ok = await self._wait_until_logged_in(timeout_ms=self.GOOGLE_AUTO_LOGIN_TIMEOUT_MS)
+            return ok, popup
+
+        return False, popup
+
+    async def _click_google_login_and_get_popup(self):
+        if not self.page:
+            return None
+
+        google_button = await self._find_first_visible(
+            [
+                "div.login-modal-content div.google-login-btn",
+                "div.google-login-btn",
+            ],
+            timeout_ms=8000,
+        )
+        if google_button is None:
+            Logger.warning("Moonshot: Google login button not found.")
+            return None
+
+        popup_task = None
+        popup = None
+        if self.context:
+            try:
+                popup_task = asyncio.create_task(self.context.wait_for_event("page", timeout=10000))
+            except Exception:
+                popup_task = None
+
+        try:
+            await google_button.click()
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to click Google login button: {e}")
+            if popup_task and (not popup_task.done()):
+                popup_task.cancel()
+            return None
+
+        if popup_task:
+            try:
+                popup = await popup_task
+            except Exception:
+                popup = None
+
+        return popup
+
+    async def login(self):
+        if not self.page:
+            return
+
+        await self.set_sidebar_status(open=True)
+
+        settled_auth_state = await self._wait_for_auth_state(timeout_ms=self.AUTH_STATE_SETTLE_TIMEOUT_MS)
+        if settled_auth_state == "signed_in":
+            Logger.info("Moonshot: already signed in.")
+            self._mark_active_ece_pair_used()
+            return
+        if settled_auth_state == "unknown":
+            Logger.debug(
+                "Moonshot: auth state did not fully settle before login check. "
+                "Proceeding with best-effort login detection."
+            )
+
+        auto_login = False
+        try:
+            auto_login = bool(self.config_manager.get_setting("providers_credentials", "auto_login"))
+        except Exception:
+            auto_login = False
+
+        user_info_container = await self._find_first_visible(
+            [
+                "aside.sidebar div.user-info-container",
+                "div.user-info-container",
+            ],
+            timeout_ms=15000,
+        )
+        if user_info_container is None:
+            Logger.warning("Moonshot: user-info container not found. Waiting for manual login...")
+            await self._wait_until_logged_in(timeout_ms=0)
+            return
+
+        try:
+            await user_info_container.click()
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to open login modal: {e}")
+            await self._wait_until_logged_in(timeout_ms=0)
+            return
+
+        post_click_auth_state = await self._wait_for_auth_state(timeout_ms=2000, stable_signed_out_ms=1000)
+        if post_click_auth_state == "signed_in":
+            Logger.info("Moonshot: session restored before login modal interaction.")
+            self._mark_active_ece_pair_used()
+            return
+
+        try:
+            await self.page.wait_for_selector("div.login-modal-content, div.google-login-btn", timeout=8000)
+        except Exception:
+            if await self._is_logged_in():
+                Logger.info("Moonshot: login already completed.")
+                return
+            Logger.warning("Moonshot: login modal did not appear in time.")
+
+        pre_google_auth_state = await self._wait_for_auth_state(timeout_ms=1500, stable_signed_out_ms=1000)
+        if pre_google_auth_state == "signed_in":
+            Logger.info("Moonshot: session restored before Google login flow.")
+            self._mark_active_ece_pair_used()
+            return
+
+        popup = None
+        if auto_login:
+            pair = self.ece_active_pair()
+            if pair and str(pair.email or "").strip() and str(pair.password or "").strip():
+                if self._is_legacy_placeholder_pair(pair.email, pair.password):
+                    Logger.warning(
+                        "Moonshot: the selected account still looks like an old placeholder identity from Quick Setup. "
+                        "Auto Login will be skipped until you replace it with real Google credentials in Credential Manager."
+                    )
+                    self.notify_user(
+                        "Moonshot Login",
+                        "Your saved Kimi account still looks like an old placeholder identity. "
+                        "Replace it with your real Google email/password in Credential Manager, or finish the login manually this time.",
+                        level="warning",
+                    )
+                else:
+                    Logger.info("Moonshot: Auto Login enabled. Attempting Google sign-in...")
+                    ok, popup = await self._perform_google_auto_login(pair.email, pair.password)
+                    if ok:
+                        Logger.success("Moonshot: login detected.")
+                        self.ece_mark_used(pair.email)
+
+                        popup_still_open = False
+                        if popup is not None:
+                            try:
+                                await self._human_delay(1.0)
+                                popup_still_open = not popup.is_closed()
+                            except Exception:
+                                popup_still_open = False
+
+                        if popup_still_open:
+                            self.notify_user(
+                                "Moonshot Login",
+                                "Kimi login succeeded, but the Google popup is still open. "
+                                "If it does not close on its own, you can close it manually.",
+                                level="info",
+                            )
+
+                        try:
+                            await self.page.bring_to_front()
+                        except Exception:
+                            pass
+                        return
+
+                    Logger.warning(
+                        "Moonshot: Auto Login could not complete cleanly. Falling back to manual completion in the browser."
+                    )
+                    self.notify_user(
+                        "Moonshot Login",
+                        "Auto Login filled what it could in the Google popup/window, but manual completion is still needed. "
+                        "Finish the Google flow in the browser, then return to IntenseRP. "
+                        "If the popup does not close on its own after login, you can close it manually.",
+                        level="warning",
+                    )
+            else:
+                Logger.warning(
+                    "Moonshot: Auto Login is enabled but no Moonshot account is configured in Credential Manager. "
+                    "Waiting for manual login..."
+                )
+
+        if await self._find_google_auth_page() is None:
+            popup = await self._click_google_login_and_get_popup()
+
+        Logger.info("Moonshot: waiting for manual Google login...")
+
+        self.notify_user(
+            "Moonshot Login",
+            "Complete the Google login flow in the browser tab/window, then return to IntenseRP. "
+            "If the popup does not close on its own after login, you can close it manually.",
+            level="warning",
+        )
+
+        await self._wait_until_logged_in(timeout_ms=0)
+        Logger.success("Moonshot: login detected.")
+        self._mark_active_ece_pair_used()
+
+    async def _get_document_lang(self) -> str:
+        if not self.page:
+            return ""
+
+        try:
+            lang = await self.page.evaluate(
+                "() => {"
+                "  const el = document.documentElement;"
+                "  if (!el) return '';"
+                "  return (el.getAttribute('lang') || el.lang || '').toString();"
+                "}"
+            )
+        except Exception as e:
+            Logger.debug(f"Failed to read Moonshot document language: {e}")
+            return ""
+
+        if not isinstance(lang, str):
+            try:
+                lang = str(lang)
+            except Exception:
+                return ""
+
+        return lang.strip()
+
+    @staticmethod
+    def _is_english_lang(lang: str) -> bool:
+        normalized = (lang or "").strip().lower()
+        if not normalized:
+            return False
+        if normalized == "en-us":
+            return True
+        if normalized == "en" or normalized.startswith("en-"):
+            return True
+        return False
+
+    async def check_ui_language(self, status_callback: Optional[Callable[[str], None]] = None) -> bool:
+        lang = await self._get_document_lang()
+        self.last_document_lang = lang or None
+
+        ok = self._is_english_lang(lang)
+        self.ui_language_ok = ok
+
+        if ok:
+            self._non_english_ui_warned = False
+            self._non_english_ui_warned_lang = None
+            return True
+
+        if (not self._non_english_ui_warned) or (self._non_english_ui_warned_lang != lang):
+            self._non_english_ui_warned = True
+            self._non_english_ui_warned_lang = lang
+
+            detected = lang or "<unset>"
+            Logger.warning(
+                f"Moonshot UI language detected as '{detected}'. "
+                "IntenseRP currently expects English UI (en-US). "
+                "Please change Kimi language to English in the browser window, then refresh/reload."
+            )
+            if status_callback:
+                status_callback("Moonshot UI language is not English. Please change it to English (en-US).")
+
+        return False
+
+    async def require_english_ui(self) -> None:
+        ok = await self.check_ui_language()
+        if ok:
+            return
+
+        detected = self.last_document_lang or "<unset>"
+        raise RuntimeError(
+            f"Moonshot UI language is not English (detected: {detected}). "
+            "IntenseRP currently requires Moonshot UI language to be English (en-US). "
+            "Please change Kimi language to English and reload the page."
+        )
+
+    def _resolve_deepthink_flags(self, model: str) -> tuple[bool, bool]:
+        enable_deepthink = bool(self.config_manager.get_setting("moonshot_behavior", "enable_deepthink"))
+        send_deepthink = bool(self.config_manager.get_setting("moonshot_behavior", "send_deepthink"))
+
+        mode = resolve_behavior_mode(model, self.provider)
+        if mode == MODE_CHAT:
+            return False, False
+        if mode == MODE_REASONER:
+            return True, send_deepthink
+
+        return enable_deepthink, send_deepthink
+
+    def _resolve_moonshot_request_settings(self, model: str, overrides: Optional[Dict[str, bool]] = None) -> Dict[str, bool]:
+        _ = (model or "").strip() or "moonshot-auto"
+        deepthink_enabled, send_deepthink = self._resolve_deepthink_flags(model)
+        search_enabled = bool(self.config_manager.get_setting("moonshot_behavior", "enable_search"))
+        send_as_text_file = bool(self.config_manager.get_setting("moonshot_behavior", "send_as_text_file"))
+
+        settings = {
+            "deepthink_enabled": bool(deepthink_enabled),
+            "send_deepthink": bool(send_deepthink),
+            "search_enabled": bool(search_enabled),
+            "send_as_text_file": bool(send_as_text_file),
+        }
+
+        if overrides:
+            for key in ("deepthink_enabled", "send_deepthink", "search_enabled", "send_as_text_file"):
+                if key in overrides:
+                    settings[key] = bool(overrides[key])
+
+        if settings["deepthink_enabled"] and settings["search_enabled"] and (not self._search_and_think_warned):
+            self._search_and_think_warned = True
+            Logger.warning(
+                "Moonshot: Search and Thinking are both enabled. "
+                "This can produce multi-stage reasoning streams that some clients (including SillyTavern) may not parse cleanly."
+            )
+
+        return settings
+
+    def _extract_moonshot_macros_from_text(self, text: str) -> tuple[str, Dict[str, bool]]:
+        return extract_macro_overrides(text, macro_actions=COMMON_REQUEST_MACRO_ACTIONS)
+
+    def _strip_moonshot_macros_from_messages(self, messages: List[Any]) -> tuple[List[Any], Dict[str, bool]]:
+        return strip_macros_from_messages(messages, macro_actions=COMMON_REQUEST_MACRO_ACTIONS)
+
+    def _read_clean_regeneration_state(self) -> Optional[Dict[str, bool]]:
+        return read_clean_regeneration_state(
+            self.cache_manager,
+            self.clean_regen_state_cache_key,
+            log_label="Clean Regeneration (Moonshot)",
+        )
+
+    def _write_clean_regeneration_state(self, state: Dict[str, bool]) -> None:
+        write_clean_regeneration_state(
+            self.cache_manager,
+            self.clean_regen_state_cache_key,
+            state,
+        )
+
+    def _build_multi_slot_cache_state(
+        self,
+        *,
+        effective_deepthink: bool,
+        enable_search: bool,
+        send_as_text_file: bool,
+    ) -> Dict[str, bool]:
+        return {
+            "deepthink_enabled": bool(effective_deepthink),
+            "search_enabled": bool(enable_search),
+            "send_as_text_file": bool(send_as_text_file),
+        }
+
+    def _parse_conversation_info_from_url(self, url: str) -> Optional[Dict[str, str]]:
+        normalized_url = str(url or "").strip()
+        if not normalized_url:
+            return None
+
+        try:
+            parsed = urlsplit(normalized_url)
+        except Exception:
+            return None
+
+        hostname = str(parsed.netloc or "").strip().lower()
+        if hostname not in {"www.kimi.com", "kimi.com"}:
+            return None
+
+        path_parts = [part for part in str(parsed.path or "").split("/") if part]
+        if len(path_parts) < 2 or path_parts[0] != "chat":
+            return None
+
+        conversation_id = str(path_parts[1] or "").strip()
+        if not conversation_id:
+            return None
+
+        return {
+            "conversation_id": conversation_id,
+            "conversation_url": f"https://www.kimi.com/chat/{conversation_id}",
+        }
+
+    async def _get_current_conversation_info(self) -> Optional[Dict[str, str]]:
+        if not self.page:
+            return None
+
+        try:
+            current_url = str(self.page.url or "")
+        except Exception:
+            current_url = ""
+
+        info = self._parse_conversation_info_from_url(current_url)
+        if info is not None:
+            return info
+
+        try:
+            live_url = await self.page.evaluate("() => window.location.href")
+        except Exception:
+            live_url = ""
+        return self._parse_conversation_info_from_url(str(live_url or ""))
+
+    async def _wait_for_current_conversation_info(
+        self,
+        timeout_ms: int = 6000,
+        poll_interval_s: float = 0.2,
+    ) -> Optional[Dict[str, str]]:
+        deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            info = await self._get_current_conversation_info()
+            if info is not None:
+                return info
+
+            if time.time() >= deadline:
+                return None
+
+            await asyncio.sleep(max(0.05, float(poll_interval_s)))
+
+    async def _delete_conversation_by_id(self, conversation_id: str) -> bool:
+        normalized_id = str(conversation_id or "").strip()
+        if not normalized_id:
+            return False
+
+        cookies = await self._get_context_cookie_dict()
+        headers = dict(getattr(self, "_last_followup_request_headers", {}) or {})
+        headers.setdefault("accept", "application/json, text/plain, */*")
+        headers.setdefault("content-type", "application/json")
+        headers.setdefault("origin", "https://www.kimi.com")
+        headers.setdefault("referer", "https://www.kimi.com/")
+
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    "https://www.kimi.com/apiv2/kimi.chat.v1.ChatService/DeleteChat",
+                    headers=headers,
+                    cookies=cookies,
+                    json={"chat_id": normalized_id},
+                    timeout=20.0,
+                )
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to auto-delete chat {normalized_id}: {e}")
+            return False
+
+        if 200 <= int(response.status_code) < 300:
+            return True
+
+        detail = str(response.text or "").strip()
+        suffix = f" ({detail[:180]})" if detail else ""
+        Logger.warning(
+            f"Moonshot: failed to auto-delete chat {normalized_id} "
+            f"(status={response.status_code}){suffix}"
+        )
+        return False
+
+    async def _auto_delete_current_chat(self) -> bool:
+        current_info = await self._wait_for_current_conversation_info(timeout_ms=3000)
+        if current_info is None:
+            Logger.debug("Moonshot: auto-delete skipped because the current chat ID was not available.")
+            return False
+
+        conversation_id = str(current_info.get("conversation_id") or "").strip()
+        if not conversation_id:
+            Logger.debug("Moonshot: auto-delete skipped because the current chat ID was empty.")
+            return False
+
+        try:
+            await self._click_new_chat()
+            await asyncio.sleep(0.4)
+            await self.set_sidebar_status(open=False)
+        except Exception as e:
+            Logger.warning(
+                f"Moonshot: auto-delete skipped because a replacement chat could not be prepared: {e}"
+            )
+            return False
+
+        if await self._delete_conversation_by_id(conversation_id):
+            Logger.info("Moonshot: auto-deleted the completed chat.")
+            return True
+
+        return False
+
+    async def _open_cached_conversation(self, conversation_url: str) -> bool:
+        if not self.page:
+            return False
+
+        target_url = str(conversation_url or "").strip()
+        if not target_url:
+            return False
+
+        try:
+            await self.page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        except Exception as e:
+            Logger.warning(f"Multi-Slot Cache (Moonshot): failed to open cached chat URL: {e}")
+            return False
+
+        auth_state = await self._wait_for_auth_state(timeout_ms=self.AUTH_STATE_SETTLE_TIMEOUT_MS)
+        if auth_state != "signed_in":
+            Logger.warning("Multi-Slot Cache (Moonshot): cached chat URL is not available for the active session.")
+            return False
+
+        editor = await self._find_first_visible(
+            [
+                "div.chat-input-editor[contenteditable='true']",
+                "div.chat-input-editor[contenteditable]",
+            ],
+            timeout_ms=60000,
+        )
+        if editor is None:
+            Logger.warning("Multi-Slot Cache (Moonshot): chat editor did not become ready.")
+            return False
+
+        try:
+            await self.set_sidebar_status(open=False)
+        except Exception:
+            pass
+
+        return True
+
+    async def _try_multi_slot_regeneration(
+        self,
+        *,
+        formatted_message: str,
+        multi_slot_state: Dict[str, Any],
+    ) -> bool:
+        account_key = self._get_multi_slot_cache_account_key()
+        payload = read_multi_slot_cache_payload(
+            self.cache_manager,
+            self.multi_slot_cache_key,
+            log_label="Multi-Slot Cache (Moonshot)",
+        )
+        entry = find_multi_slot_cache_entry(payload, account_key, formatted_message, multi_slot_state)
+        if entry is None:
+            return False
+
+        current_info = await self._get_current_conversation_info()
+        if current_info is None or current_info["conversation_id"] != entry["conversation_id"]:
+            Logger.info("Multi-Slot Cache (Moonshot): opening cached conversation for regeneration...")
+            opened = await self._open_cached_conversation(entry["conversation_url"])
+            if not opened:
+                return False
+            current_info = await self._get_current_conversation_info()
+            if current_info is None or current_info["conversation_id"] != entry["conversation_id"]:
+                Logger.warning(
+                    "Multi-Slot Cache (Moonshot): cached conversation URL opened, but the expected "
+                    "chat ID was not available. Falling back to a new chat."
+                )
+                return False
+
+        try:
+            await self.set_deepthink_state(bool(multi_slot_state.get("deepthink_enabled")))
+            await self.set_search_state(bool(multi_slot_state.get("search_enabled")))
+            await asyncio.sleep(0.2)
+        except Exception:
+            pass
+
+        Logger.info("Multi-Slot Cache (Moonshot): cached prompt match found. Attempting to regenerate...")
+        if not await self._click_regenerate():
+            Logger.warning(
+                "Multi-Slot Cache (Moonshot): regenerate button unavailable. Removing cached entry."
+            )
+            remove_multi_slot_cache_entry(
+                self.cache_manager,
+                self.multi_slot_cache_key,
+                account_key,
+                entry["conversation_id"],
+                log_label="Multi-Slot Cache (Moonshot)",
+            )
+            return False
+
+        return True
+
+    def _format_messages(self, messages: Union[str, List[Any]]) -> str:
+        return format_request_messages(self.config_manager, messages)
+
+    @staticmethod
+    def _coerce_request_body_bytes(value: Any) -> bytes | None:
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value)
+        if isinstance(value, str):
+            return value.encode("utf-8")
+        return None
+
+    def _extract_request_body_bytes(self, request) -> bytes | None:
+        for attr_name in ("post_data_buffer", "post_data"):
+            try:
+                value = getattr(request, attr_name)
+            except Exception:
+                continue
+
+            if callable(value):
+                try:
+                    value = value()
+                except Exception:
+                    continue
+
+            body = self._coerce_request_body_bytes(value)
+            if body is not None:
+                return body
+
+        try:
+            json_payload = request.post_data_json
+        except Exception:
+            json_payload = None
+        if json_payload is not None:
+            try:
+                return json.dumps(json_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            except Exception:
+                return None
+
+        return None
+
+    async def generate_response(
+        self,
+        message: Union[str, List[Any]],
+        model: str = "moonshot-auto",
+        stream: bool = False,
+        temperature: float = None,
+        top_p: float = None,
+        max_tokens: int | None = None,
+        abort_event: asyncio.Event = None,
+    ):
+        _ = (stream, temperature, top_p, max_tokens)
+        response_queue = asyncio.Queue()
+
+        await self.require_english_ui()
+
+        self._connect_buffer = bytearray()
+        self.thinking_active = False
+        self.abort_requested = False
+        self.current_abort_event = abort_event
+        self._degrade_notice_logged = False
+
+        resolved_model = (model or "").strip() or "moonshot-auto"
+        self.current_model = resolved_model
+
+        macros_overrides: Dict[str, bool] = {}
+        message_for_formatting = message
+        if isinstance(message, list):
+            message_for_formatting, macros_overrides = self._strip_moonshot_macros_from_messages(message)
+        elif isinstance(message, str):
+            message_for_formatting, macros_overrides = self._extract_moonshot_macros_from_text(message)
+
+        if macros_overrides:
+            Logger.debug(f"Moonshot macros applied: {macros_overrides}")
+
+        effective_settings = self._resolve_moonshot_request_settings(resolved_model, overrides=macros_overrides)
+        effective_deepthink = effective_settings["deepthink_enabled"]
+        effective_send_deepthink = effective_settings["send_deepthink"]
+        enable_search = effective_settings["search_enabled"]
+        send_as_text_file = effective_settings["send_as_text_file"]
+        self.current_send_deepthink = effective_send_deepthink
+
+        async def handle_route(route):
+            request = route.request
+            Logger.info("Intercepting Moonshot API request...")
+            Logger.debug(f"Intercepted request to: {request.url}")
+
+            headers = await request.all_headers()
+            forwarded_followup_headers = self._build_settings_request_headers(headers)
+            if forwarded_followup_headers:
+                self._last_followup_request_headers = dict(forwarded_followup_headers)
+            headers.pop("content-length", None)
+            headers.pop("host", None)
+
+            cookies = await self.context.cookies()
+            cookie_dict = {c["name"]: c["value"] for c in cookies}
+            request_body = self._extract_request_body_bytes(request)
+
+            full_response_body = bytearray()
+            response_headers: Dict[str, str] = {}
+            response_status = 200
+            aborted = False
+
+            try:
+                async with httpx.AsyncClient() as client:
+                    request_kwargs: Dict[str, Any] = {
+                        "headers": headers,
+                        "cookies": cookie_dict,
+                        "timeout": 90.0,
+                    }
+                    if request_body is not None:
+                        request_kwargs["content"] = request_body
+
+                    async with client.stream(request.method, request.url, **request_kwargs) as response:
+                        response_status = int(response.status_code)
+                        for k, v in response.headers.items():
+                            response_headers[k] = v
+
+                        async for chunk in response.aiter_bytes():
+                            if self.abort_requested or (abort_event and abort_event.is_set()):
+                                Logger.debug("Abort detected during Moonshot streaming, stopping...")
+                                aborted = True
+                                break
+
+                            full_response_body.extend(chunk)
+                            await self._process_connect_chunk(
+                                chunk,
+                                response_queue,
+                                anti_censorship=bool(
+                                    self.config_manager.get_setting("moonshot_behavior", "anti_censorship")
+                                ),
+                                send_deepthink=bool(effective_send_deepthink),
+                            )
+            except httpx.ReadError as e:
+                if not aborted and not self.abort_requested:
+                    Logger.error(f"Read error during Moonshot intercepted request: {e}")
+                    await response_queue.put({"error": str(e)})
+            except Exception as e:
+                if not aborted and not self.abort_requested:
+                    Logger.error(f"Error during Moonshot intercepted request: {e}")
+                    await response_queue.put({"error": str(e)})
+
+            if aborted or self.abort_requested:
+                Logger.warning("Moonshot generation aborted by user.")
+                await self._click_stop_button()
+
+            try:
+                await route.fulfill(body=bytes(full_response_body), status=response_status, headers=response_headers)
+            except Exception as e:
+                Logger.error(f"Moonshot: error fulfilling route: {e}")
+
+            await response_queue.put(None)
+            if not aborted and not self.abort_requested:
+                Logger.success("Moonshot response streaming completed.")
+
+        await self.page.route(self.CHAT_ROUTE_GLOB, handle_route)
+        await self.page.route(self.REGEN_ROUTE_GLOB, handle_route)
+
+        try:
+            formatted_message = self._format_messages(message_for_formatting)
+            moonshot_extra_prompt_texts: Dict[str, str] = {}
+            if send_as_text_file:
+                try:
+                    moonshot_text_file_filler = str(
+                        self.config_manager.get_setting("moonshot_behavior", "text_file_filler") or "."
+                    )
+                except Exception:
+                    moonshot_text_file_filler = "."
+                if moonshot_text_file_filler.strip():
+                    moonshot_extra_prompt_texts["text_file_filler"] = moonshot_text_file_filler
+            self._capture_diagnostics_prompt_snapshot(
+                formatted_message,
+                extra_prompt_texts=moonshot_extra_prompt_texts or None,
+                metadata={
+                    "model": resolved_model,
+                    "deepthink_enabled": bool(effective_deepthink),
+                    "send_deepthink": bool(effective_send_deepthink),
+                    "search_enabled": bool(enable_search),
+                    "send_as_text_file": bool(send_as_text_file),
+                },
+            )
+            # Kimi's composer controls are flaky while the sidebar is open.
+            await self.set_sidebar_status(open=False)
+
+            clean_regeneration = bool(self.config_manager.get_setting("moonshot_behavior", "clean_regeneration"))
+            multi_slot_cache_enabled = bool(
+                clean_regeneration
+                and self.config_manager.get_setting("moonshot_behavior", "multi_slot_cache")
+            )
+            try:
+                auto_delete_requested = bool(
+                    self.config_manager.get_setting("moonshot_behavior", "auto_delete_chats")
+                )
+            except Exception:
+                auto_delete_requested = False
+            auto_delete_enabled = bool(auto_delete_requested and (not clean_regeneration))
+            if auto_delete_requested and clean_regeneration:
+                Logger.warning(
+                    "Moonshot: Delete Chat After Reply is skipped for this request because "
+                    "Reuse Matching Chat is enabled."
+                )
+            regenerated = False
+            current_cache_matched = False
+            should_record_multi_slot = False
+            clean_regen_state = None
+            multi_slot_state = None
+
+            if clean_regeneration:
+                clean_regen_state = {
+                    "deepthink_enabled": bool(effective_deepthink),
+                    "search_enabled": bool(enable_search),
+                    "send_as_text_file": bool(send_as_text_file),
+                }
+                multi_slot_state = self._build_multi_slot_cache_state(
+                    effective_deepthink=bool(effective_deepthink),
+                    enable_search=bool(enable_search),
+                    send_as_text_file=bool(send_as_text_file),
+                )
+
+                last_message = self.cache_manager.read_cache(self.clean_regen_message_cache_key)
+                last_state = self._read_clean_regeneration_state()
+
+                message_matches = last_message == formatted_message
+                state_matches = last_state == clean_regen_state
+
+                if message_matches and state_matches:
+                    current_cache_matched = True
+                    Logger.info("Clean Regeneration (Moonshot): Message and settings match cache. Attempting to regenerate...")
+                    if await self._click_regenerate():
+                        Logger.info("Clean Regeneration (Moonshot): Button clicked. Regenerating...")
+                        regenerated = True
+                        self.cache_manager.write_cache(self.clean_regen_message_cache_key, formatted_message)
+                        self._write_clean_regeneration_state(clean_regen_state)
+                    else:
+                        Logger.warning("Clean Regeneration (Moonshot): Button not found. Falling back to new chat.")
+
+            if (
+                (not regenerated)
+                and multi_slot_cache_enabled
+                and multi_slot_state
+                and (not current_cache_matched)
+            ):
+                regenerated = await self._try_multi_slot_regeneration(
+                    formatted_message=formatted_message,
+                    multi_slot_state=multi_slot_state,
+                )
+                if regenerated and clean_regen_state:
+                    self.cache_manager.write_cache(self.clean_regen_message_cache_key, formatted_message)
+                    self._write_clean_regeneration_state(clean_regen_state)
+
+            if not regenerated:
+                Logger.info("Moonshot: preparing new chat session...")
+                await self._click_new_chat()
+                await asyncio.sleep(0.4)
+                await self.set_sidebar_status(open=False)
+
+                await self.set_deepthink_state(effective_deepthink)
+                await self.set_search_state(enable_search)
+                await asyncio.sleep(0.2)
+
+                if send_as_text_file:
+                    Logger.info("Moonshot: sending message as text file...")
+                    file_payload = {
+                        "name": "prompt.txt",
+                        "mimeType": "text/plain",
+                        "buffer": formatted_message.encode("utf-8"),
+                    }
+                    await self._upload_file(file_payload)
+                    filler = self.config_manager.get_setting("moonshot_behavior", "text_file_filler") or "."
+                    await self._enter_message(str(filler))
+                    upload_timeout = int(self.config_manager.get_setting("moonshot_behavior", "file_upload_timeout") or 15)
+                    Logger.info("Moonshot: sending request...")
+                    await self._send_message(timeout=upload_timeout)
+                else:
+                    await self._enter_message(formatted_message)
+                    Logger.info("Moonshot: sending request...")
+                    await self._send_message()
+
+                if clean_regeneration:
+                    self.cache_manager.write_cache(self.clean_regen_message_cache_key, formatted_message)
+                    self._write_clean_regeneration_state(clean_regen_state)
+                    should_record_multi_slot = bool(multi_slot_cache_enabled and multi_slot_state)
+
+            stream_had_error = False
+            async for item in self._iterate_response_queue(
+                response_queue,
+                abort_event=abort_event,
+                first_chunk_timeout_s=self.INTERCEPT_FIRST_CHUNK_TIMEOUT_S,
+                idle_timeout_s=self.INTERCEPT_IDLE_TIMEOUT_S,
+                on_timeout=self._click_stop_button,
+            ):
+                if isinstance(item, dict) and "error" in item:
+                    stream_had_error = True
+                    yield f"data: {json.dumps(item)}\n\n"
+                    break
+
+                yield item
+
+            if should_record_multi_slot and (not stream_had_error) and (not self.abort_requested):
+                conversation_info = await self._wait_for_current_conversation_info(timeout_ms=6000)
+                if conversation_info is None:
+                    Logger.debug(
+                        "Multi-Slot Cache (Moonshot): could not resolve conversation URL after "
+                        "generation; skipping cache save."
+                    )
+                else:
+                    upsert_multi_slot_cache_entry(
+                        self.cache_manager,
+                        self.multi_slot_cache_key,
+                        self._get_multi_slot_cache_account_key(),
+                        {
+                            "conversation_id": conversation_info["conversation_id"],
+                            "conversation_url": conversation_info["conversation_url"],
+                            "prompt": formatted_message,
+                            "state": multi_slot_state,
+                        },
+                        log_label="Multi-Slot Cache (Moonshot)",
+                    )
+
+            if (
+                auto_delete_enabled
+                and (not stream_had_error)
+                and (not self.abort_requested)
+                and not (abort_event and abort_event.is_set())
+            ):
+                await self._auto_delete_current_chat()
+
+        finally:
+            self.current_abort_event = None
+            self.abort_requested = False
+            self.current_model = None
+            self.current_send_deepthink = None
+            self.thinking_active = False
+            self._connect_buffer = bytearray()
+            try:
+                await self.page.unroute(self.CHAT_ROUTE_GLOB)
+            except Exception:
+                pass
+            try:
+                await self.page.unroute(self.REGEN_ROUTE_GLOB)
+            except Exception:
+                pass
+
+    async def abort_generation(self):
+        Logger.info("Moonshot: abort generation requested...")
+        self.abort_requested = True
+        if self.current_abort_event:
+            self.current_abort_event.set()
+        await self._click_stop_button()
+
+    def _moonshot_signature_looks_like_stop(self, signature: str | None) -> bool:
+        if not signature:
+            return False
+        lowered = signature.lower()
+        return any(token in lowered for token in ("stop", "cancel", "abort", "pause", "square"))
+
+    async def _click_stop_button(self):
+        try:
+            send_button = self.page.locator("div.send-button-container")
+            if await send_button.count() == 0:
+                return False
+            if not await send_button.first.is_visible():
+                return False
+
+            current_signature = await self._read_control_signature(send_button)
+            cached_send_signature = getattr(self, "_send_control_signature", None)
+            if cached_send_signature and current_signature == cached_send_signature:
+                Logger.debug("Moonshot: composer control matches send mode. Skipping stop click.")
+                return False
+            if (not cached_send_signature) and (not self._moonshot_signature_looks_like_stop(current_signature)):
+                Logger.debug("Moonshot: composer control could not be verified as stop mode.")
+                return False
+
+            await send_button.first.click(timeout=2000)
+            return True
+        except Exception as e:
+            Logger.debug(f"Moonshot: stop button click failed: {e}")
+            return False
+
+    def _iter_connect_payloads(self, chunk: bytes) -> List[bytes]:
+        payloads: List[bytes] = []
+        if not chunk:
+            return payloads
+
+        self._connect_buffer.extend(chunk)
+
+        while True:
+            # Kimi Connect envelope appears to be:
+            #   1 byte flags/type + 4 bytes big-endian payload length + payload bytes
+            if len(self._connect_buffer) < 5:
+                break
+
+            frame_len = int.from_bytes(self._connect_buffer[1:5], byteorder="big", signed=False)
+            if frame_len == 0:
+                del self._connect_buffer[:5]
+                continue
+
+            if frame_len > self.CONNECT_MAX_FRAME_BYTES:
+                # Best-effort re-sync when frame boundaries are misaligned
+                del self._connect_buffer[:1]
+                continue
+
+            total_size = 5 + frame_len
+            if len(self._connect_buffer) < total_size:
+                break
+
+            payload = bytes(self._connect_buffer[5:total_size])
+            del self._connect_buffer[:total_size]
+            payloads.append(payload)
+
+        return payloads
+
+    @staticmethod
+    def _decode_connect_payload(payload: bytes) -> Optional[Dict[str, Any]]:
+        if not payload:
+            return None
+
+        text = payload.decode("utf-8", errors="ignore").strip()
+        if not text:
+            return None
+
+        if (not text.startswith("{")) or (not text.endswith("}")):
+            start = text.find("{")
+            end = text.rfind("}")
+            if start == -1 or end <= start:
+                return None
+            text = text[start : end + 1]
+
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        return data
+
+    @staticmethod
+    def _read_block_content(block: Dict[str, Any], key: str) -> str:
+        sub = block.get(key)
+        if not isinstance(sub, dict):
+            return ""
+        content = sub.get("content")
+        if isinstance(content, str):
+            return content
+        return ""
+
+    async def _process_connect_chunk(
+        self,
+        chunk: bytes,
+        queue: asyncio.Queue,
+        *,
+        anti_censorship: bool,
+        send_deepthink: bool,
+    ) -> None:
+        for payload in self._iter_connect_payloads(chunk):
+            data = self._decode_connect_payload(payload)
+            if not data:
+                continue
+
+            content_parts: List[str] = []
+            finish_reason: Optional[str] = None
+
+            notification = data.get("notification")
+            if isinstance(notification, dict):
+                note_type = str(notification.get("type") or "")
+                note_msg = str(notification.get("message") or "")
+
+                if note_type == "TYPE_MODEL_DEGRADE" and note_msg and (not self._degrade_notice_logged):
+                    self._degrade_notice_logged = True
+                    Logger.warning(f"Moonshot model degrade notice: {note_msg}")
+
+                if anti_censorship:
+                    lowered_type = note_type.strip().lower()
+                    lowered_msg = note_msg.strip().lower()
+                    is_filter_like = (
+                        ("content" in lowered_type and "filter" in lowered_type)
+                        or ("beyond my current scope" in lowered_msg)
+                    )
+                    if is_filter_like:
+                        if self.thinking_active:
+                            if send_deepthink:
+                                content_parts.append("</think>")
+                            self.thinking_active = False
+                        finish_reason = "stop"
+
+            op = str(data.get("op") or "")
+            mask = str(data.get("mask") or "")
+            block = data.get("block")
+            message = data.get("message")
+
+            if not isinstance(block, dict):
+                block = {}
+            if not isinstance(message, dict):
+                message = {}
+
+            if mask in {"block.think", "block.think.content"}:
+                think_text = self._read_block_content(block, "think")
+                if not self.thinking_active:
+                    if send_deepthink:
+                        content_parts.append("<think>")
+                    self.thinking_active = True
+                if think_text and send_deepthink:
+                    content_parts.append(think_text)
+
+            elif mask in {"block.text", "block.text.content"}:
+                text_piece = self._read_block_content(block, "text")
+                if self.thinking_active:
+                    if send_deepthink:
+                        content_parts.append("</think>")
+                    self.thinking_active = False
+                if text_piece:
+                    content_parts.append(text_piece)
+
+            elif mask == "message.status":
+                status = str(message.get("status") or "")
+                if status == "MESSAGE_STATUS_COMPLETED":
+                    if self.thinking_active:
+                        if send_deepthink:
+                            content_parts.append("</think>")
+                        self.thinking_active = False
+                    finish_reason = "stop"
+
+            if "done" in data:
+                if self.thinking_active:
+                    if send_deepthink:
+                        content_parts.append("</think>")
+                    self.thinking_active = False
+                finish_reason = "stop"
+
+            if op == "append" and (mask in {"block.think.content", "block.text.content"}):
+                pass
+
+            content = "".join(content_parts)
+            if content or finish_reason:
+                model_name = self.current_model or "moonshot-auto"
+                openai_chunk = {
+                    "id": "chatcmpl-custom",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": content} if content else {},
+                            "finish_reason": finish_reason,
+                        }
+                    ],
+                }
+                await queue.put(f"data: {json.dumps(openai_chunk)}\n\n")
+
+    async def _read_current_model_name(self) -> str:
+        selectors = [
+            "div.current-model span.name",
+            "div.current-model div.model-name span.name",
+            "div.current-model .name",
+        ]
+
+        for selector in selectors:
+            try:
+                locator = self.page.locator(selector)
+                if await locator.count() == 0:
+                    continue
+                text = (await locator.first.inner_text() or "").strip()
+                if text:
+                    return text
+            except Exception:
+                continue
+
+        return ""
+
+    async def _select_kimi_model(self, target_model: str) -> bool:
+        trigger = await self._find_first_visible(["div.current-model"], timeout_ms=8000)
+        if trigger is None:
+            Logger.warning("Moonshot: model selector trigger not found.")
+            return False
+
+        try:
+            await trigger.click()
+            await self.page.wait_for_selector("div.models-container", timeout=5000, state="visible")
+            await self.page.wait_for_selector("div.models-container div.model-item", timeout=5000, state="attached")
+        except Exception as e:
+            Logger.warning(f"Moonshot: model picker did not open: {e}")
+            return False
+
+        target_norm = self._normalize_text(target_model)
+        items = self.page.locator("div.models-container div.model-item")
+        count = await items.count()
+        if count == 0:
+            Logger.warning("Moonshot: no model items found in picker.")
+            return False
+
+        for idx in range(min(count, 30)):
+            item = items.nth(idx)
+            name_locator = item.locator("div.model-item-content div.header div.model-name span.name")
+            if await name_locator.count() == 0:
+                name_locator = item.locator("span.name")
+            if await name_locator.count() == 0:
+                continue
+
+            name_text = (await name_locator.first.inner_text() or "").strip()
+            if self._normalize_text(name_text) != target_norm:
+                continue
+
+            try:
+                await item.click()
+            except Exception as e:
+                Logger.warning(f"Moonshot: failed to click model '{target_model}': {e}")
+                return False
+
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                current = await self._read_current_model_name()
+                if self._normalize_text(current) == target_norm:
+                    return True
+                await asyncio.sleep(0.1)
+
+            current_after = await self._read_current_model_name()
+            Logger.warning(
+                "Moonshot: model selection click finished but "
+                f"did not confirm '{target_model}' (current: '{current_after or '<unknown>'}')."
+            )
+            return False
+
+        Logger.warning(f"Moonshot: target model '{target_model}' not found in picker.")
+        return False
+
+    async def set_deepthink_state(self, state: bool):
+        current = await self._read_current_model_name()
+        current_norm = self._normalize_text(current)
+        instant_norm = self._normalize_text(self.MODEL_INSTANT)
+        thinking_norm = self._normalize_text(self.MODEL_THINKING)
+
+        target_model = self.MODEL_THINKING if state else self.MODEL_INSTANT
+        target_norm = self._normalize_text(target_model)
+
+        if current_norm == target_norm:
+            return
+
+        if (current_norm not in {instant_norm, thinking_norm}) and (not state):
+            target_model = self.MODEL_INSTANT
+
+        switched = await self._select_kimi_model(target_model)
+        if not switched:
+            Logger.warning(
+                f"Moonshot: failed to set Thinking mode target model '{target_model}'."
+            )
+
+    async def _is_search_enabled(self) -> bool:
+        indicator = self.page.locator(
+            "div.chat-editor div.tool-switch.open.showClose",
+            has_text="Internet off",
+        )
+        try:
+            count = await indicator.count()
+            if count == 0:
+                return True
+            for idx in range(min(count, 3)):
+                item = indicator.nth(idx)
+                if await item.is_visible():
+                    return False
+        except Exception:
+            return True
+        return True
+
+    async def _wait_for_connect_menu_open(self, timeout_ms: int = 1200) -> bool:
+        if not self.page:
+            return False
+
+        try:
+            await self.page.wait_for_selector("div.connect-container", timeout=int(timeout_ms), state="visible")
+        except Exception:
+            return False
+
+        connect_items = self.page.locator("div.connect-container div.connect-item")
+        return await self._wait_for_locator_count(connect_items, minimum_count=2, timeout_ms=max(500, int(timeout_ms)))
+
+    async def _dispatch_connect_trigger_events(self, tool_item) -> None:
+        try:
+            await tool_item.evaluate(
+                """(el) => {
+                    if (!el) return;
+                    const rect = el.getBoundingClientRect();
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+
+                    const mouseEvents = ['mousemove', 'mouseover', 'mouseenter'];
+                    for (const type of mouseEvents) {
+                        try {
+                            el.dispatchEvent(new MouseEvent(type, {
+                                bubbles: true,
+                                cancelable: true,
+                                clientX: cx,
+                                clientY: cy,
+                                view: window
+                            }));
+                        } catch (_) {}
+                    }
+
+                    const pointerEvents = ['pointerover', 'pointerenter', 'pointermove'];
+                    for (const type of pointerEvents) {
+                        try {
+                            el.dispatchEvent(new PointerEvent(type, {
+                                bubbles: true,
+                                cancelable: true,
+                                pointerType: 'mouse',
+                                clientX: cx,
+                                clientY: cy
+                            }));
+                        } catch (_) {}
+                    }
+
+                    try { el.focus(); } catch (_) {}
+                }"""
+            )
+        except Exception:
+            pass
+
+    async def _open_search_connect_menu(self, tool_item) -> bool:
+        if not self.page:
+            return False
+
+        if await self._wait_for_connect_menu_open(timeout_ms=400):
+            return True
+
+        try:
+            await tool_item.scroll_into_view_if_needed()
+        except Exception:
+            pass
+
+        try:
+            await tool_item.hover()
+        except Exception:
+            pass
+        if await self._wait_for_connect_menu_open(timeout_ms=1200):
+            return True
+
+        try:
+            box = await tool_item.bounding_box()
+            if box:
+                cx = box["x"] + (box["width"] / 2.0)
+                cy = box["y"] + (box["height"] / 2.0)
+                await self.page.mouse.move(cx, cy)
+                await asyncio.sleep(0.08)
+                await self.page.mouse.move(cx + 1, cy + 1)
+        except Exception:
+            pass
+        if await self._wait_for_connect_menu_open(timeout_ms=1000):
+            return True
+
+        await self._dispatch_connect_trigger_events(tool_item)
+        if await self._wait_for_connect_menu_open(timeout_ms=1000):
+            return True
+
+        # Sometimes this submenu opens on click rather than hover
+        try:
+            await tool_item.click(timeout=1500)
+        except Exception:
+            pass
+        if await self._wait_for_connect_menu_open(timeout_ms=1000):
+            return True
+
+        try:
+            await tool_item.click(timeout=1500, force=True)
+        except Exception:
+            pass
+        return await self._wait_for_connect_menu_open(timeout_ms=1000)
+
+    async def _set_search_state_via_toolkit(self, state: bool) -> bool:
+        toolkit_button = await self._find_first_visible(["div.toolkit-trigger-btn"], timeout_ms=8000)
+        if toolkit_button is None:
+            Logger.warning("Moonshot: toolkit trigger button not found.")
+            return False
+
+        try:
+            await toolkit_button.click()
+            await self.page.wait_for_selector("div.toolkit-container", timeout=3000, state="visible")
+        except Exception as e:
+            Logger.warning(f"Moonshot: toolkit menu did not open: {e}")
+            return False
+
+        parent_tool = await self._find_nth_visible(
+            [
+                # Preferred selector: toolkit entries (first can be <label>, next are usually <div>)
+                "div.toolkit-container > .toolkit-item",
+                "div.toolkit-container .toolkit-item",
+                # Fallback in case class names change
+                "div.toolkit-container > *",
+            ],
+            # Kimi's Search submenu is currently the fifth visible item in the + menu
+            visible_index=4,
+            timeout_ms=3000,
+        )
+        if parent_tool is None:
+            Logger.warning("Moonshot: search toolkit entry not found.")
+            return False
+
+        opened = await self._open_search_connect_menu(parent_tool)
+        if not opened:
+            Logger.warning("Moonshot: search submenu did not appear after hover/click/event fallbacks.")
+            return False
+
+        connect_items = self.page.locator("div.connect-container div.connect-item")
+        has_connect_items = await self._wait_for_locator_count(connect_items, minimum_count=2, timeout_ms=3000)
+        if not has_connect_items:
+            Logger.warning("Moonshot: search submenu items not found.")
+            return False
+
+        target_index = 0 if state else 1
+        try:
+            await connect_items.nth(target_index).click()
+            return True
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to click search state option: {e}")
+            return False
+
+    async def set_search_state(self, state: bool):
+        current = await self._is_search_enabled()
+        if current == state:
+            return
+
+        if state:
+            quick_enable = self.page.locator(
+                "div.chat-editor div.tool-switch.open.showClose",
+                has_text="Internet off",
+            )
+            if await quick_enable.count() > 0:
+                try:
+                    await quick_enable.first.click()
+                    await asyncio.sleep(0.15)
+                    if await self._is_search_enabled():
+                        return
+                except Exception:
+                    pass
+
+        ok = await self._set_search_state_via_toolkit(state)
+        if not ok:
+            Logger.warning(f"Moonshot: could not set Search to {state}.")
+            return
+
+        await asyncio.sleep(0.2)
+        after = await self._is_search_enabled()
+        if after != state:
+            Logger.warning(f"Moonshot: Search state mismatch after toggle (wanted={state}, actual={after}).")
+
+    async def _is_sidebar_open(self) -> Optional[bool]:
+        if not self.page:
+            return None
+
+        app = self.page.locator("div.app.has-sidebar")
+        app_count = await app.count()
+        for idx in range(min(app_count, 5)):
+            candidate = app.nth(idx)
+            try:
+                if not await candidate.is_visible():
+                    continue
+            except Exception:
+                continue
+
+            class_attr = await candidate.get_attribute("class") or ""
+            classes = set(class_attr.split())
+            return "fold" in classes
+
+        if app_count > 0:
+            class_attr = await app.first.get_attribute("class") or ""
+            classes = set(class_attr.split())
+            return "fold" in classes
+
+        return None
+
+    async def _wait_for_locator_count(
+        self,
+        locator,
+        minimum_count: int = 1,
+        timeout_ms: int = 8000,
+        poll_interval_s: float = 0.1,
+    ) -> bool:
+        deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            try:
+                count = await locator.count()
+            except Exception:
+                count = 0
+            if count >= int(minimum_count):
+                return True
+            if time.time() >= deadline:
+                return False
+            await asyncio.sleep(max(0.05, float(poll_interval_s)))
+
+    async def _wait_for_first_attached(
+        self,
+        selectors: List[str],
+        timeout_ms: int = 8000,
+        poll_interval_s: float = 0.15,
+    ):
+        if not self.page:
+            return None
+
+        deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            for selector in selectors:
+                locator = self.page.locator(selector)
+                try:
+                    count = await locator.count()
+                except Exception:
+                    count = 0
+                if count > 0:
+                    return locator.first
+
+            if time.time() >= deadline:
+                return None
+            await asyncio.sleep(max(0.05, float(poll_interval_s)))
+
+    async def _find_first_visible(
+        self,
+        selectors: List[str],
+        timeout_ms: int = 0,
+        poll_interval_s: float = 0.15,
+    ):
+        if not self.page:
+            return None
+
+        deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            for selector in selectors:
+                locator = self.page.locator(selector)
+                try:
+                    count = await locator.count()
+                except Exception:
+                    count = 0
+                for idx in range(min(count, 10)):
+                    item = locator.nth(idx)
+                    try:
+                        if await item.is_visible():
+                            return item
+                    except Exception:
+                        continue
+
+            if timeout_ms <= 0 or time.time() >= deadline:
+                return None
+
+            await asyncio.sleep(max(0.05, float(poll_interval_s)))
+
+    async def _find_nth_visible(
+        self,
+        selectors: List[str],
+        visible_index: int,
+        timeout_ms: int = 0,
+        poll_interval_s: float = 0.15,
+    ):
+        if not self.page:
+            return None
+
+        target = max(0, int(visible_index))
+        deadline = time.time() + max(0.0, float(timeout_ms) / 1000.0)
+
+        while True:
+            for selector in selectors:
+                locator = self.page.locator(selector)
+                try:
+                    count = await locator.count()
+                except Exception:
+                    count = 0
+
+                visible_seen = 0
+                for idx in range(min(count, 40)):
+                    item = locator.nth(idx)
+                    try:
+                        if not await item.is_visible():
+                            continue
+                    except Exception:
+                        continue
+
+                    if visible_seen == target:
+                        return item
+                    visible_seen += 1
+
+            if timeout_ms <= 0 or time.time() >= deadline:
+                return None
+
+            await asyncio.sleep(max(0.05, float(poll_interval_s)))
+
+    async def set_sidebar_status(self, open: bool):
+        if not self.page:
+            return
+
+        target_open = bool(open)
+
+        for _ in range(3):
+            is_open = await self._is_sidebar_open()
+            if is_open == target_open:
+                return
+
+            if target_open:
+                button = await self._find_first_visible(
+                    [
+                        "div.expand-btn:has(svg[name='LeftBar'])",
+                    ],
+                    timeout_ms=1500,
+                )
+                if button is None:
+                    Logger.warning("Moonshot: open sidebar button not found.")
+                    return
+            else:
+                button = await self._find_first_visible(
+                    [
+                        "aside.sidebar div.sidebar-header div.expand-btn:has(svg[name='LeftBar'])",
+                        "div.expand-btn:has(svg[name='LeftBar'])",
+                    ],
+                    timeout_ms=1500,
+                )
+                if button is None:
+                    # Fallback: Escape often closes slide panels in Kimi
+                    try:
+                        await self.page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.1)
+                    continue
+
+            try:
+                await button.click(timeout=2000)
+            except Exception as e:
+                action = "open" if target_open else "close"
+                Logger.warning(f"Moonshot: failed to {action} sidebar: {e}")
+                return
+
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                state_now = await self._is_sidebar_open()
+                if state_now == target_open:
+                    return
+                await asyncio.sleep(0.1)
+
+        final_state = await self._is_sidebar_open()
+        if final_state != target_open:
+            Logger.warning(
+                f"Moonshot: sidebar state mismatch after toggle "
+                f"(wanted_open={target_open}, is_open={final_state})."
+            )
+
+    async def click_new_chat(self, source: str = "auto"):
+        _ = source
+        await self.set_sidebar_status(open=True)
+        new_chat_button = await self._find_first_visible(
+            [
+                "aside.sidebar div.sidebar-new-chat a.new-chat-btn",
+                "aside.sidebar a.new-chat-btn[href*='chat_enter_method=new_chat']",
+                "aside.sidebar a[href*='chat_enter_method=new_chat']:has-text('New Chat')",
+            ],
+            timeout_ms=8000,
+        )
+        if new_chat_button is None:
+            Logger.warning("Moonshot: New Chat button not found.")
+            await self.set_sidebar_status(open=False)
+            return
+
+        try:
+            await new_chat_button.click(timeout=2000)
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to click New Chat: {e}")
+        finally:
+            await asyncio.sleep(0.1)
+            await self.set_sidebar_status(open=False)
+
+    async def enter_message(self, message: str):
+        await self._enter_message(message)
+
+    async def send_message(self, timeout: int = None):
+        await self._send_message(timeout=timeout)
+
+    async def _enter_message(self, message: str):
+        await self.set_sidebar_status(open=False)
+
+        editor = await self._find_first_visible(
+            [
+                "div.chat-input-editor[contenteditable='true']",
+                "div.chat-input-editor[contenteditable]",
+            ],
+            timeout_ms=10000,
+        )
+        if editor is None:
+            Logger.warning("Moonshot: message editor not found.")
+            return
+
+        try:
+            await editor.click()
+            await self.page.keyboard.press("Control+A")
+            await self.page.keyboard.press("Backspace")
+            if message:
+                pasted = False
+                try:
+                    await self.page.keyboard.insert_text(message)
+                    pasted = True
+                except Exception:
+                    pasted = False
+
+                if not pasted:
+                    try:
+                        await editor.fill(message)
+                        pasted = True
+                    except Exception:
+                        pasted = False
+
+                if not pasted:
+                    await editor.type(message, delay=0)
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to enter message: {e}")
+
+    async def _send_message(self, timeout: int = None):
+        send_button = await self._find_first_visible(["div.send-button-container"], timeout_ms=10000)
+        if send_button is None:
+            Logger.warning("Moonshot: send button not found.")
+            return
+
+        await self._remember_send_control_signature(send_button)
+        if timeout and timeout > 0:
+            deadline = time.time() + float(timeout)
+            while time.time() < deadline:
+                class_attr = await send_button.get_attribute("class") or ""
+                if "disabled" not in class_attr.split():
+                    break
+                await asyncio.sleep(0.2)
+
+        class_attr = await send_button.get_attribute("class") or ""
+        if "disabled" in class_attr.split():
+            Logger.warning("Moonshot: send button is disabled. Cannot send message.")
+            return
+
+        try:
+            await send_button.click()
+        except Exception as e:
+            Logger.warning(f"Moonshot: failed to click send button: {e}")
+
+    async def _click_new_chat(self):
+        await self.click_new_chat(source="auto")
+
+    async def _click_regenerate(self) -> bool:
+        actions = self.page.locator("div.segment-assistant-actions-content")
+        has_actions = await self._wait_for_locator_count(actions, minimum_count=1, timeout_ms=8000)
+        if not has_actions:
+            Logger.warning("Moonshot: regenerate action container not found.")
+            return False
+        count = await actions.count()
+
+        async def _click_if_enabled(candidate) -> bool:
+            try:
+                if not await candidate.is_visible():
+                    return False
+            except Exception:
+                return False
+
+            try:
+                class_attr = await candidate.get_attribute("class") or ""
+            except Exception:
+                class_attr = ""
+            try:
+                aria_disabled = (await candidate.get_attribute("aria-disabled") or "").strip().lower()
+            except Exception:
+                aria_disabled = ""
+
+            if ("disabled" in class_attr.split()) or (aria_disabled == "true"):
+                return False
+
+            try:
+                await candidate.click()
+                return True
+            except Exception:
+                return False
+
+        target_bar = None
+        for bar_idx in range(count - 1, -1, -1):
+            bar = actions.nth(bar_idx)
+            try:
+                if not await bar.is_visible():
+                    continue
+            except Exception:
+                continue
+            target_bar = bar
+            break
+
+        if target_bar is None:
+            Logger.warning("Moonshot: no visible regenerate action bar found.")
+            return False
+
+        # This is desperate. Sometimes the actions belt only shows up after a hover, perhaps due to a bug or something
+        try:
+            await target_bar.scroll_into_view_if_needed()
+        except Exception:
+            pass
+        try:
+            await target_bar.hover()
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+
+        # regenerate is the Refresh icon
+        refresh_btn = target_bar.locator(":scope > div.icon-button:has(svg[name='Refresh'])")
+        refresh_count = await refresh_btn.count()
+        if refresh_count == 0:
+            Logger.warning("Moonshot: strict regenerate target (Refresh icon) not found.")
+            return False
+
+        for idx in range(min(refresh_count, 3)):
+            if await _click_if_enabled(refresh_btn.nth(idx)):
+                return True
+
+        Logger.warning("Moonshot: strict regenerate target found but unavailable.")
+        return False
+
+    async def upload_file(self, file_spec: Any) -> None:
+        await self._upload_file(file_spec)
+
+    async def _upload_file(self, file_spec: Any):
+        toolkit_button = await self._find_first_visible(["div.toolkit-trigger-btn"], timeout_ms=5000)
+        if toolkit_button is not None:
+            try:
+                await toolkit_button.click()
+            except Exception:
+                pass
+
+        file_input = await self._wait_for_first_attached(
+            [
+                "input.hidden-input[type='file']",
+                "input[type='file'].hidden-input",
+                "input[type='file']",
+            ],
+            timeout_ms=8000,
+        )
+        if file_input is None:
+            Logger.warning("Moonshot: file input not found.")
+            return
+
+        try:
+            await file_input.set_input_files(file_spec)
+            await asyncio.sleep(0.8)
+        except Exception as e:
+            Logger.warning(f"Moonshot: file upload failed: {e}")
