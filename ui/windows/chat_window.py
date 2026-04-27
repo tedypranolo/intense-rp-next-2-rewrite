@@ -1,22 +1,26 @@
 import asyncio
-import html
 import json
 import secrets
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
+    QStyle,
     QSplitter,
-    QTextEdit,
+    QStyledItemDelegate,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -28,6 +32,149 @@ from ui.core.icons import IconType, IconUtils
 from ui.niche.chat_history_dialog import ChatHistoryDialog
 from utils.saved_prompts import find_prompt, get_saved_prompts
 from utils.logger import Logger
+
+
+class ChatMessageModel(QAbstractListModel):
+    RoleRole = Qt.UserRole + 1
+    TextRole = Qt.UserRole + 2
+    SpeakerRole = Qt.UserRole + 3
+    DraftRole = Qt.UserRole + 4
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items: list[dict[str, Any]] = []
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self._items)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:
+        if not index.isValid() or not (0 <= index.row() < len(self._items)):
+            return None
+        item = self._items[index.row()]
+        if role == Qt.DisplayRole:
+            return item.get("text", "")
+        if role == self.RoleRole:
+            return item.get("role", "")
+        if role == self.TextRole:
+            return item.get("text", "")
+        if role == self.SpeakerRole:
+            role_name = str(item.get("role") or "assistant")
+            if role_name == "user":
+                return "You"
+            if role_name == "system":
+                return "System"
+            return "Assistant"
+        if role == self.DraftRole:
+            return bool(item.get("draft"))
+        return None
+
+    def append_message(self, role: str, text: str, *, draft: bool = False) -> int:
+        row = len(self._items)
+        self.beginInsertRows(QModelIndex(), row, row)
+        self._items.append({"role": str(role or "assistant"), "text": str(text or ""), "draft": bool(draft)})
+        self.endInsertRows()
+        return row
+
+    def update_message(self, row: int, text: str, *, draft: bool | None = None) -> None:
+        if not (0 <= row < len(self._items)):
+            return
+        self._items[row]["text"] = str(text or "")
+        if draft is not None:
+            self._items[row]["draft"] = bool(draft)
+        index = self.index(row, 0)
+        self.dataChanged.emit(index, index, [Qt.DisplayRole, self.TextRole, self.DraftRole])
+
+    def clear(self) -> None:
+        if not self._items:
+            return
+        self.beginResetModel()
+        self._items.clear()
+        self.endResetModel()
+
+    def text_at(self, row: int) -> str:
+        if not (0 <= row < len(self._items)):
+            return ""
+        return str(self._items[row].get("text") or "")
+
+    def transcript_through(self, row: int) -> str:
+        lines: list[str] = []
+        for item in self._items[: row + 1]:
+            role_name = str(item.get("role") or "assistant")
+            if role_name == "user":
+                speaker = "You"
+            elif role_name == "system":
+                speaker = "System"
+            else:
+                speaker = "Assistant"
+            text = str(item.get("text") or "")
+            if text:
+                lines.append(f"{speaker}:\n{text}")
+        return "\n\n".join(lines)
+
+
+class ChatMessageDelegate(QStyledItemDelegate):
+    _margin_x = 12
+    _margin_y = 10
+    _header_gap = 6
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        painter.save()
+        role = str(index.data(ChatMessageModel.RoleRole) or "assistant")
+        speaker = str(index.data(ChatMessageModel.SpeakerRole) or "")
+        text = str(index.data(ChatMessageModel.TextRole) or "")
+        draft = bool(index.data(ChatMessageModel.DraftRole))
+
+        bg = QColor("#263242" if role == "user" else "#252526")
+        if option.state & QStyle.StateFlag.State_Selected:
+            bg = QColor(BrandColors.ITEM_SELECTED)
+        elif option.state & QStyle.StateFlag.State_MouseOver:
+            bg = QColor(BrandColors.ITEM_HOVER)
+
+        rect = option.rect.adjusted(6, 4, -6, -4)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, 6, 6)
+
+        header_font = QFont(option.font)
+        header_font.setBold(True)
+        header_rect = rect.adjusted(self._margin_x, self._margin_y, -44, 0)
+        header_rect.setHeight(option.fontMetrics.height() + 2)
+        painter.setPen(QColor(BrandColors.TEXT_SOFT if draft else BrandColors.TEXT_PRIMARY))
+        painter.setFont(header_font)
+        painter.drawText(header_rect, Qt.AlignLeft | Qt.AlignVCenter, speaker)
+
+        body_font = QFont(option.font)
+        painter.setFont(body_font)
+        painter.setPen(QColor(BrandColors.TEXT_SOFT))
+        body_rect = rect.adjusted(
+            self._margin_x,
+            self._margin_y + header_rect.height() + self._header_gap,
+            -self._margin_x,
+            -self._margin_y,
+        )
+        painter.drawText(body_rect, Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop, text)
+        painter.restore()
+
+    def sizeHint(self, option, index: QModelIndex):
+        text = str(index.data(ChatMessageModel.TextRole) or "")
+        view_width = int(option.rect.width())
+        if view_width <= 0 and option.widget is not None:
+            view_width = int(option.widget.width())
+        width = max(160, view_width - 48)
+        body_rect = option.fontMetrics.boundingRect(
+            0,
+            0,
+            width,
+            200000,
+            Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop,
+            text or " ",
+        )
+        header_height = option.fontMetrics.height() + 2
+        height = self._margin_y * 2 + header_height + self._header_gap + max(option.fontMetrics.height(), body_rect.height())
+        return QSize(max(160, view_width), height + 8)
 
 
 class ThinkingStreamParser:
@@ -99,13 +246,19 @@ class ChatWindow(QMainWindow):
         self._assistant_answer = ""
         self._assistant_thinking = ""
         self._assistant_rendered = False
+        self._assistant_row: int | None = None
         self._stream_had_error = False
         self.history_store = ChatHistoryStore(self.config_manager.config_dir)
         self.history_dialog = None
+        self._hovered_message_row = -1
 
         self.setWindowTitle("Chat")
         self.resize(920, 720)
         self._build_ui()
+        self._assistant_render_timer = QTimer(self)
+        self._assistant_render_timer.setSingleShot(True)
+        self._assistant_render_timer.setInterval(33)
+        self._assistant_render_timer.timeout.connect(self._flush_assistant_render)
         self._sync_runtime_state()
 
     def _build_ui(self) -> None:
@@ -147,10 +300,43 @@ class ChatWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Vertical)
 
-        self.transcript = QTextEdit()
-        self.transcript.setReadOnly(True)
-        self.transcript.setPlaceholderText("Conversation")
+        self.message_model = ChatMessageModel(self)
+        self.transcript = QListView()
+        self.transcript.setModel(self.message_model)
+        self.transcript.setItemDelegate(ChatMessageDelegate(self.transcript))
+        self.transcript.setAlternatingRowColors(False)
+        self.transcript.setLayoutMode(QListView.LayoutMode.Batched)
+        self.transcript.setResizeMode(QListView.ResizeMode.Adjust)
+        self.transcript.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.transcript.setMouseTracking(True)
+        self.transcript.viewport().setMouseTracking(True)
+        self.transcript.viewport().installEventFilter(self)
+        self.transcript.selectionModel().currentChanged.connect(lambda *_args: self._position_copy_button())
+        self.transcript.verticalScrollBar().valueChanged.connect(lambda *_args: self._position_copy_button())
+        self.transcript.setStyleSheet(
+            f"""
+            QListView {{
+                background: {BrandColors.WINDOW_BG};
+                border: 1px solid {BrandColors.INPUT_BORDER};
+                border-radius: 6px;
+                outline: 0;
+            }}
+            """
+        )
         splitter.addWidget(self.transcript)
+
+        self.copy_button = QToolButton(self.transcript.viewport())
+        self.copy_button.setAutoRaise(True)
+        self.copy_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.copy_button.setToolTip("Copy message options")
+        IconUtils.apply_icon(self.copy_button, "copy.svg", BrandColors.TEXT_PRIMARY, size=16)
+        copy_menu = QMenu(self.copy_button)
+        copy_message_action = copy_menu.addAction("Copy Message")
+        copy_message_action.triggered.connect(self._copy_selected_message)
+        copy_above_action = copy_menu.addAction("Copy All Above")
+        copy_above_action.triggered.connect(self._copy_messages_above)
+        self.copy_button.setMenu(copy_menu)
+        self.copy_button.hide()
 
         self.thinking = QPlainTextEdit()
         self.thinking.setReadOnly(True)
@@ -250,9 +436,14 @@ class ChatWindow(QMainWindow):
         self._assistant_answer = ""
         self._assistant_thinking = ""
         self._assistant_rendered = False
+        if self._assistant_render_timer.isActive():
+            self._assistant_render_timer.stop()
+        self._assistant_row = None
         self._stream_had_error = False
         self._parser.reset()
-        self.transcript.clear()
+        self.message_model.clear()
+        self._hovered_message_row = -1
+        self.copy_button.hide()
         self.thinking.clear()
         self.status_label.setText("Started a new in-app thread.")
         self.history_store.ensure_session(
@@ -347,10 +538,11 @@ class ChatWindow(QMainWindow):
             model=self.model_input.text().strip() or None,
         )
         self.history_store.append_message(self.session_id, "user", user_text)
-        self._append_transcript("You", user_text)
+        self._append_transcript("user", user_text)
         self._assistant_answer = ""
         self._assistant_thinking = ""
         self._assistant_rendered = False
+        self._assistant_row = None
         self._stream_had_error = False
         self._parser.reset()
         self.thinking.clear()
@@ -402,8 +594,10 @@ class ChatWindow(QMainWindow):
         if answer_tail:
             self._assistant_answer += answer_tail
             self._render_assistant_progress()
+        self._flush_assistant_render()
 
         if self._assistant_answer:
+            self._finish_assistant_message()
             self.messages.append({"role": "assistant", "content": self._assistant_answer})
             self.history_store.append_message(
                 self.session_id,
@@ -456,26 +650,93 @@ class ChatWindow(QMainWindow):
             return message["content"]
         return ""
 
-    def _append_transcript(self, speaker: str, text: str) -> None:
-        self.transcript.append(
-            f"<p><b>{html.escape(speaker)}:</b><br>{html.escape(text).replace(chr(10), '<br>')}</p>"
-        )
-        self.transcript.verticalScrollBar().setValue(self.transcript.verticalScrollBar().maximum())
+    def _append_transcript(self, role: str, text: str, *, draft: bool = False) -> int:
+        row = self.message_model.append_message(role, text, draft=draft)
+        self.transcript.scrollToBottom()
+        self._position_copy_button()
+        return row
 
     def _render_assistant_progress(self) -> None:
         self._assistant_rendered = True
-        self._render_messages(extra_assistant=self._assistant_answer)
+        if not self._assistant_render_timer.isActive():
+            self._assistant_render_timer.start()
+
+    def _flush_assistant_render(self) -> None:
+        if not self._assistant_rendered:
+            return
+        if self._assistant_render_timer.isActive():
+            self._assistant_render_timer.stop()
+        if self._assistant_row is None:
+            self._assistant_row = self._append_transcript("assistant", self._assistant_answer, draft=True)
+        else:
+            self.message_model.update_message(self._assistant_row, self._assistant_answer, draft=True)
+            self.transcript.scrollToBottom()
+        self._assistant_rendered = False
+        self._position_copy_button()
+
+    def _finish_assistant_message(self) -> None:
+        if self._assistant_row is not None:
+            self.message_model.update_message(self._assistant_row, self._assistant_answer, draft=False)
+        self._assistant_row = None
 
     def _render_messages(self, extra_assistant: str | None = None) -> None:
-        plain = []
+        self.message_model.clear()
+        self._assistant_row = None
         for item in self.messages:
-            speaker = "You" if item.get("role") == "user" else "Assistant"
-            plain.append((speaker, item.get("content") or ""))
+            role = item.get("role") or "assistant"
+            self._append_transcript(role, item.get("content") or "")
         if extra_assistant is not None:
-            plain.append(("Assistant", extra_assistant))
-        self.transcript.clear()
-        for speaker, text in plain:
-            self._append_transcript(speaker, text)
+            self._assistant_row = self._append_transcript("assistant", extra_assistant, draft=True)
+
+    def _message_row_for_copy(self) -> int:
+        if self._hovered_message_row >= 0:
+            return self._hovered_message_row
+        current = self.transcript.currentIndex()
+        if current.isValid():
+            return current.row()
+        return -1
+
+    def _copy_selected_message(self) -> None:
+        row = self._message_row_for_copy()
+        text = self.message_model.text_at(row)
+        if text:
+            QApplication.clipboard().setText(text)
+
+    def _copy_messages_above(self) -> None:
+        row = self._message_row_for_copy()
+        text = self.message_model.transcript_through(row)
+        if text:
+            QApplication.clipboard().setText(text)
+
+    def _position_copy_button(self) -> None:
+        row = self._message_row_for_copy()
+        index = self.message_model.index(row, 0)
+        if not index.isValid():
+            self.copy_button.hide()
+            return
+        rect = self.transcript.visualRect(index)
+        if not rect.isValid() or rect.bottom() < 0 or rect.top() > self.transcript.viewport().height():
+            self.copy_button.hide()
+            return
+        size = self.copy_button.sizeHint()
+        x = max(0, rect.right() - size.width() - 12)
+        y = max(0, rect.top() + 10)
+        self.copy_button.move(x, y)
+        self.copy_button.show()
+        self.copy_button.raise_()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.transcript.viewport():
+            if event.type() == QEvent.Type.MouseMove:
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                index = self.transcript.indexAt(pos)
+                self._hovered_message_row = index.row() if index.isValid() else -1
+                self._position_copy_button()
+            elif event.type() in {QEvent.Type.Leave, QEvent.Type.Resize}:
+                if event.type() == QEvent.Type.Leave and not self.copy_button.underMouse():
+                    self._hovered_message_row = -1
+                self._position_copy_button()
+        return super().eventFilter(watched, event)
 
     def closeEvent(self, event) -> None:
         if self._abort_event is not None:
