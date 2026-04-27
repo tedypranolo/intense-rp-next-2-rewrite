@@ -162,6 +162,9 @@ class ChatCompletionRequest(BaseModel):
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     max_tokens: Optional[int] = None
+    irp_session_id: Optional[str] = None
+    irp_continue_thread: bool = False
+    irp_source: str = "api"
 
 
 CompletionPromptInput = Union[str, List[str]]
@@ -284,6 +287,22 @@ def _make_text_completion_sse_chunk(parsed: dict, *, default_model: str) -> str 
     return f"data: {json.dumps(completion_chunk)}\n\n"
 
 @dataclass
+class PersistentThreadState:
+    session_id: str
+    provider: DriverProvider
+    conversation_id: Optional[str] = None
+    conversation_url: Optional[str] = None
+    header_snapshot: Dict[str, str] = None
+    last_seen_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.header_snapshot is None:
+            self.header_snapshot = {}
+        if not self.last_seen_at:
+            self.last_seen_at = time.time()
+
+
+@dataclass
 class QueueEntry:
     id: str
     queued_at: float
@@ -295,6 +314,9 @@ class QueueEntry:
     target_slot_id: str = ""
     target_slot_label: Optional[str] = None
     api_key_name: Optional[str] = None
+    session_id: Optional[str] = None
+    continue_thread: bool = False
+    source: str = "api"
 
 class RequestQueueFullError(Exception):
     def __init__(self, *, max_size: int, current_size: int):
@@ -455,6 +477,7 @@ class API:
         self.current_abort_event: asyncio.Event = None
         self.current_entries_by_slot_id: dict[str, QueueEntry] = {}
         self.current_abort_events_by_slot_id: dict[str, asyncio.Event] = {}
+        self._persistent_threads: dict[str, PersistentThreadState] = {}
         self.remote_control: RemoteControlWeb | None = None
         if remote_actions is not None:
             self.remote_control = RemoteControlWeb(
@@ -664,6 +687,81 @@ class API:
             )
 
         raise HTTPException(status_code=400, detail=detail)
+
+    async def _enqueue_chat_request(
+        self,
+        request: ChatCompletionRequest,
+        api_key_name: Optional[str] = None,
+    ) -> tuple[QueueEntry, asyncio.Queue, asyncio.Event]:
+        if not self.driver.is_running:
+            raise HTTPException(status_code=503, detail="Driver is not running")
+
+        target_slot = self._resolve_request_slot(request.model)
+        target_provider = target_slot.provider
+        self._ensure_supported_model_id(request.model, target_provider)
+
+        response_queue = asyncio.Queue()
+        abort_event = asyncio.Event()
+        entry = QueueEntry(
+            id=secrets.token_hex(4),
+            queued_at=time.time(),
+            request=request,
+            request_type="chat",
+            target_provider=target_provider,
+            response_queue=response_queue,
+            abort_event=abort_event,
+            target_slot_id=target_slot.id,
+            target_slot_label=target_slot.label,
+            api_key_name=api_key_name,
+            session_id=(request.irp_session_id or None),
+            continue_thread=bool(request.irp_continue_thread),
+            source=str(request.irp_source or "api"),
+        )
+        try:
+            await self._get_request_queue_for_slot(target_slot.id).put(entry)
+        except RequestQueueFullError as exc:
+            Logger.warning(
+                "Rejecting chat completion request because the request queue is full "
+                f"({exc.current_size}/{exc.max_size} pending requests)."
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Request queue is full. Please retry shortly.",
+                headers={"Retry-After": "1"},
+            ) from exc
+        return entry, response_queue, abort_event
+
+    async def attach_current_deepseek_thread(self, session_id: str) -> bool:
+        normalized_session_id = str(session_id or "").strip()
+        if not normalized_session_id:
+            return False
+
+        try:
+            driver = self._get_driver_for_provider(DriverProvider.DEEPSEEK)
+        except Exception:
+            return False
+
+        snapshot_getter = getattr(driver, "get_current_conversation_snapshot", None)
+        if not callable(snapshot_getter):
+            return False
+
+        snapshot = await snapshot_getter()
+        if not isinstance(snapshot, dict):
+            return False
+
+        state = self._persistent_threads.setdefault(
+            normalized_session_id,
+            PersistentThreadState(
+                session_id=normalized_session_id,
+                provider=DriverProvider.DEEPSEEK,
+            ),
+        )
+        state.conversation_id = snapshot.get("conversation_id")
+        state.conversation_url = snapshot.get("conversation_url")
+        header_snapshot = snapshot.get("header_snapshot")
+        state.header_snapshot = dict(header_snapshot) if isinstance(header_snapshot, dict) else {}
+        state.last_seen_at = time.time()
+        return bool(state.conversation_url)
 
     def _find_processing_slot_id_for_abort_event(
         self, abort_event: asyncio.Event | None
@@ -963,12 +1061,8 @@ class API:
             # Optional API key authentication (Bearer token)
             api_key_name = self._authorize_request(raw_request)
 
-            if not self.driver.is_running:
-                raise HTTPException(status_code=503, detail="Driver is not running")
-
             target_slot = self._resolve_request_slot(request.model)
             target_provider = target_slot.provider
-            self._ensure_supported_model_id(request.model, target_provider)
 
             # Log incoming request
             msg_count = len(request.messages)
@@ -980,37 +1074,10 @@ class API:
                 + (f" using loadout '{loadout_name}'" if loadout_name else "")
             )
 
-            # Create a queue for the response chunks
-            response_queue = asyncio.Queue()
-            
-            # Create an abort event for this request
-            abort_event = asyncio.Event()
-            
-            # Put the request, response queue, and abort event into the main request queue
-            entry = QueueEntry(
-                id=secrets.token_hex(4),
-                queued_at=time.time(),
-                request=request,
-                request_type="chat",
-                target_provider=target_provider,
-                response_queue=response_queue,
-                abort_event=abort_event,
-                target_slot_id=target_slot.id,
-                target_slot_label=target_slot.label,
+            _, response_queue, abort_event = await self._enqueue_chat_request(
+                request,
                 api_key_name=api_key_name,
             )
-            try:
-                await self._get_request_queue_for_slot(target_slot.id).put(entry)
-            except RequestQueueFullError as exc:
-                Logger.warning(
-                    "Rejecting chat completion request because the request queue is full "
-                    f"({exc.current_size}/{exc.max_size} pending requests)."
-                )
-                raise HTTPException(
-                    status_code=429,
-                    detail="Request queue is full. Please retry shortly.",
-                    headers={"Retry-After": "1"},
-                ) from exc
             
             if request.stream:
                 return StreamingResponse(
@@ -1330,6 +1397,17 @@ class API:
         request_type = getattr(entry, "request_type", "chat")
         response_queue = entry.response_queue
         abort_event = entry.abort_event
+        session_state = None
+        if entry.session_id:
+            session_state_obj = self._persistent_threads.setdefault(
+                entry.session_id,
+                PersistentThreadState(
+                    session_id=entry.session_id,
+                    provider=provider,
+                ),
+            )
+            session_state_obj.provider = provider
+            session_state = session_state_obj.__dict__
         loadout_name = self._get_active_loadout_name_for_provider(provider)
         Logger.info(
             f"Processing queued {request_type} request for {slot.label}..."
@@ -1396,15 +1474,20 @@ class API:
                         if request_type == "chat"
                         else _normalize_text_completion_prompt(request.prompt)
                     )
-                    async for chunk in driver.generate_response(
-                        message=driver_message,
-                        model=request.model,
-                        stream=request.stream,
-                        temperature=request.temperature,
-                        top_p=request.top_p,
-                        max_tokens=request.max_tokens,
-                        abort_event=abort_event,
-                    ):
+                    generate_kwargs = {
+                        "message": driver_message,
+                        "model": request.model,
+                        "stream": request.stream,
+                        "temperature": request.temperature,
+                        "top_p": request.top_p,
+                        "max_tokens": request.max_tokens,
+                        "abort_event": abort_event,
+                    }
+                    if session_state is not None and provider == DriverProvider.DEEPSEEK:
+                        generate_kwargs["session_state"] = session_state
+                        generate_kwargs["continue_thread"] = bool(entry.continue_thread)
+
+                    async for chunk in driver.generate_response(**generate_kwargs):
                         if abort_event.is_set():
                             Logger.debug("Request aborted, stopping chunk forwarding...")
                             break

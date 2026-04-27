@@ -487,6 +487,16 @@ class DeepSeekDriver(BaseDriver):
 
         return self._parse_conversation_info_from_url(current_url)
 
+    async def get_current_conversation_snapshot(self) -> Optional[Dict[str, Any]]:
+        info = await self._get_current_conversation_info()
+        if not info:
+            return None
+        return {
+            **info,
+            "header_snapshot": dict(self._last_followup_request_headers or {}),
+            "last_seen_at": time.time(),
+        }
+
     async def _wait_for_current_conversation_info(
         self,
         timeout_ms: int = 6000,
@@ -502,6 +512,19 @@ class DeepSeekDriver(BaseDriver):
                 return None
 
             await asyncio.sleep(max(0.05, float(poll_interval_s)))
+
+    async def _refresh_persistent_session_state(self, session_state: Dict[str, Any] | None) -> None:
+        if not isinstance(session_state, dict):
+            return
+
+        info = await self._wait_for_current_conversation_info(timeout_ms=6000)
+        if info is None:
+            return
+
+        session_state["conversation_id"] = info["conversation_id"]
+        session_state["conversation_url"] = info["conversation_url"]
+        session_state["header_snapshot"] = dict(self._last_followup_request_headers or {})
+        session_state["last_seen_at"] = time.time()
 
     @classmethod
     def _build_followup_request_headers(cls, source_headers: Any) -> Dict[str, str]:
@@ -746,7 +769,18 @@ class DeepSeekDriver(BaseDriver):
 
         return True
 
-    async def generate_response(self, message: Union[str, List[Any]], model: str = "deepseek-auto", stream: bool = False, temperature: float = None, top_p: float = None, max_tokens: int | None = None, abort_event: asyncio.Event = None):
+    async def generate_response(
+        self,
+        message: Union[str, List[Any]],
+        model: str = "deepseek-auto",
+        stream: bool = False,
+        temperature: float = None,
+        top_p: float = None,
+        max_tokens: int | None = None,
+        abort_event: asyncio.Event = None,
+        session_state: Dict[str, Any] | None = None,
+        continue_thread: bool = False,
+    ):
         """
         Generates a response from DeepSeek.
         This function intercepts the network request to support streaming.
@@ -761,6 +795,12 @@ class DeepSeekDriver(BaseDriver):
         intercepted_response: httpx.Response | None = None
         intercepted_request_abort = asyncio.Event()
         intercepted_request_finished = asyncio.Event()
+        persistent_session_enabled = isinstance(session_state, dict)
+        reuse_existing_thread = bool(
+            persistent_session_enabled
+            and continue_thread
+            and str(session_state.get("conversation_url") or "").strip()
+        )
 
         def get_intercepted_activity_count() -> int:
             return intercepted_activity_count
@@ -951,7 +991,11 @@ class DeepSeekDriver(BaseDriver):
             clean_regeneration = bool(
                 self.config_manager.get_setting("deepseek_behavior", "clean_regeneration")
             )
-            continue_existing_chat = self._continue_existing_chat_enabled()
+            if persistent_session_enabled:
+                clean_regeneration = False
+                continue_existing_chat = reuse_existing_thread
+            else:
+                continue_existing_chat = self._continue_existing_chat_enabled()
             multi_slot_cache_enabled = bool(
                 clean_regeneration
                 and self.config_manager.get_setting("deepseek_behavior", "multi_slot_cache")
@@ -961,6 +1005,8 @@ class DeepSeekDriver(BaseDriver):
                     self.config_manager.get_setting("deepseek_behavior", "auto_delete_chats")
                 )
             except Exception:
+                auto_delete_requested = False
+            if persistent_session_enabled:
                 auto_delete_requested = False
             auto_delete_enabled = bool(
                 auto_delete_requested
@@ -1041,9 +1087,29 @@ class DeepSeekDriver(BaseDriver):
             if not regenerated:
                 # Trigger UI interaction
                 if continue_existing_chat:
-                    Logger.info(
-                        "DeepSeek: continuing the current conversation; skipping New Chat click."
-                    )
+                    conversation_url = str(session_state.get("conversation_url") or "").strip() if isinstance(session_state, dict) else ""
+                    if conversation_url:
+                        current_info = await self._get_current_conversation_info()
+                        expected_id = str(session_state.get("conversation_id") or "").strip() if isinstance(session_state, dict) else ""
+                        if current_info is None or (expected_id and current_info.get("conversation_id") != expected_id):
+                            Logger.info("DeepSeek: reopening persistent conversation for follow-up...")
+                            opened = await self._open_cached_conversation(conversation_url)
+                            if not opened:
+                                Logger.warning(
+                                    "DeepSeek: persistent conversation reopen failed; creating a fresh chat."
+                                )
+                                await self._click_new_chat()
+                                await asyncio.sleep(0.5)
+                        else:
+                            Logger.info(
+                                "DeepSeek: continuing the current conversation; skipping New Chat click."
+                            )
+                    else:
+                        Logger.warning(
+                            "DeepSeek: persistent conversation URL is missing; creating a fresh chat."
+                        )
+                        await self._click_new_chat()
+                        await asyncio.sleep(0.5)
                 else:
                     # Clear previous chat by clicking New Chat
                     Logger.info("Preparing new chat session...")
@@ -1115,6 +1181,14 @@ class DeepSeekDriver(BaseDriver):
                     break
                 
                 yield item
+
+            if (
+                persistent_session_enabled
+                and (not stream_had_error)
+                and (not self.abort_requested)
+                and not (abort_event and abort_event.is_set())
+            ):
+                await self._refresh_persistent_session_state(session_state)
 
             if should_record_multi_slot and (not stream_had_error) and (not self.abort_requested):
                 if self._last_generation_censored:

@@ -23,6 +23,7 @@ from config.manager import ConfigManager
 from config.loadouts import get_behavior_category_for_provider, get_loadout_field_defs
 from remote_control import RemoteControlActions
 from ui.windows.settings_window import SettingsWindow
+from ui.windows.chat_window import ChatWindow
 from ui.windows.console_window import ConsoleWindow
 from ui.windows.help_window import HelpWindow
 from ui.windows.welcome_window import WelcomeWindow
@@ -486,6 +487,26 @@ class MainWindow(QMainWindow):
         self.settings_button.setCursor(Qt.PointingHandCursor)
         self.settings_button.clicked.connect(self.open_settings)
         button_layout.addWidget(self.settings_button, 1)
+
+        self.chat_button = QPushButton("Chat")
+        self.chat_button.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {BrandColors.SIDEBAR_BG};
+                color: {BrandColors.TEXT_PRIMARY};
+                border: none;
+                padding: 12px 20px;
+                border-radius: 6px;
+                font-size: {BrandColors.FONT_SIZE_REGULAR};
+            }}
+            QPushButton:hover {{
+                background-color: {BrandColors.ITEM_HOVER};
+            }}
+        """)
+        IconUtils.apply_icon(self.chat_button, IconType.PLUS, BrandColors.TEXT_PRIMARY)
+        self.chat_button.setIconSize(QSize(16, 16))
+        self.chat_button.setCursor(Qt.PointingHandCursor)
+        self.chat_button.clicked.connect(self.open_chat_window)
+        button_layout.addWidget(self.chat_button, 1)
         
         self.layout.addLayout(button_layout)
 
@@ -568,6 +589,7 @@ class MainWindow(QMainWindow):
         self._stop_task: asyncio.Task | None = None
         self._shutdown_task: asyncio.Task | None = None
         self.settings_window = None
+        self.chat_window = None
         self._settings_button_loading = False
         self.console_window = None
         self.help_window = None
@@ -734,7 +756,7 @@ class MainWindow(QMainWindow):
 
     def _iter_tray_windows(self):
         windows = [self]
-        for attr in ("settings_window", "help_window", "console_window"):
+        for attr in ("settings_window", "chat_window", "help_window", "console_window"):
             win = getattr(self, attr, None)
             if win is not None:
                 windows.append(win)
@@ -2154,6 +2176,14 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
         QTimer.singleShot(60, self._finish_open_settings)
 
+    def open_chat_window(self):
+        if not self.chat_window:
+            self.chat_window = ChatWindow(self.config_manager, None)
+        self.chat_window.set_runtime_api(getattr(self, "api", None))
+        self.chat_window.show()
+        self.chat_window.raise_()
+        self.chat_window.activateWindow()
+
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._schedule_queue_preview_refresh)
@@ -3101,6 +3131,8 @@ class MainWindow(QMainWindow):
                 ),
             )
             self._set_queue_preview_api(self.api)
+            if self.chat_window is not None:
+                self.chat_window.set_runtime_api(self.api)
 
             # Configure Uvicorn with log_config=None to avoid "Unable to configure formatter 'default'" error
             config = uvicorn.Config(
@@ -3273,6 +3305,8 @@ class MainWindow(QMainWindow):
                 finally:
                     self.api = None
                     self._set_queue_preview_api(None)
+                    if self.chat_window is not None:
+                        self.chat_window.set_runtime_api(None)
 
             server = getattr(self, "server", None)
             server_task = getattr(self, "server_task", None)
@@ -3368,6 +3402,8 @@ class MainWindow(QMainWindow):
                 finally:
                     self.api = None
                     self._set_queue_preview_api(None)
+                    if self.chat_window is not None:
+                        self.chat_window.set_runtime_api(None)
 
             server = getattr(self, "server", None)
             server_task = getattr(self, "server_task", None)
@@ -3462,6 +3498,9 @@ class MainWindow(QMainWindow):
                 self._exit_requested = False
                 event.ignore()
                 return
+        if self.chat_window:
+            self.chat_window.close()
+            self.chat_window = None
         
         status_text = self.status_label.text()
         if any(state in status_text for state in ["Stopped", "Ready", "Browser Closed/Crashed"]):
@@ -3469,6 +3508,9 @@ class MainWindow(QMainWindow):
             if self.console_window:
                 self.console_window.force_close()
                 self.console_window = None
+            if self.chat_window:
+                self.chat_window.close()
+                self.chat_window = None
 
             self._cleanup_tray_icon()
             self._request_application_quit()
