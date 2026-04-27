@@ -428,6 +428,17 @@ class DeepSeekDriver(BaseDriver):
             state,
         )
 
+    def _continue_existing_chat_enabled(self) -> bool:
+        try:
+            return bool(
+                self.config_manager.get_setting(
+                    "deepseek_behavior",
+                    "continue_existing_chat",
+                )
+            )
+        except Exception:
+            return False
+
     def _build_multi_slot_cache_state(
         self,
         *,
@@ -940,6 +951,7 @@ class DeepSeekDriver(BaseDriver):
             clean_regeneration = bool(
                 self.config_manager.get_setting("deepseek_behavior", "clean_regeneration")
             )
+            continue_existing_chat = self._continue_existing_chat_enabled()
             multi_slot_cache_enabled = bool(
                 clean_regeneration
                 and self.config_manager.get_setting("deepseek_behavior", "multi_slot_cache")
@@ -950,11 +962,20 @@ class DeepSeekDriver(BaseDriver):
                 )
             except Exception:
                 auto_delete_requested = False
-            auto_delete_enabled = bool(auto_delete_requested and (not clean_regeneration))
+            auto_delete_enabled = bool(
+                auto_delete_requested
+                and (not clean_regeneration)
+                and (not continue_existing_chat)
+            )
             if auto_delete_requested and clean_regeneration:
                 Logger.warning(
                     "DeepSeek: Delete Chat After Reply is skipped for this request because "
                     "Reuse Matching Chat is enabled."
+                )
+            if auto_delete_requested and continue_existing_chat:
+                Logger.warning(
+                    "DeepSeek: Delete Chat After Reply is skipped for this request because "
+                    "Continue Existing Chat is enabled."
                 )
             regenerated = False
             current_cache_matched = False
@@ -1019,11 +1040,16 @@ class DeepSeekDriver(BaseDriver):
             
             if not regenerated:
                 # Trigger UI interaction
-                # Clear previous chat by clicking New Chat
-                Logger.info("Preparing new chat session...")
-                await self._click_new_chat()
-                # Small wait for the UI to update
-                await asyncio.sleep(0.5)
+                if continue_existing_chat:
+                    Logger.info(
+                        "DeepSeek: continuing the current conversation; skipping New Chat click."
+                    )
+                else:
+                    # Clear previous chat by clicking New Chat
+                    Logger.info("Preparing new chat session...")
+                    await self._click_new_chat()
+                    # Small wait for the UI to update
+                    await asyncio.sleep(0.5)
 
                 # Apply settings before sending
                 await self.set_model_type_state(effective_model_type)

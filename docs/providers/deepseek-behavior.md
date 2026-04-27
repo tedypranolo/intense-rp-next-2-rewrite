@@ -143,6 +143,20 @@ When you send the exact same prompt twice in a row, IntenseRP can regenerate the
 
 ---
 
+## :material-chat-plus-outline: Continue Existing Chat
+
+By default, DeepSeek requests start from a fresh provider chat. **Continue Existing Chat** skips the automatic New Chat click and sends the prompt into whichever DeepSeek chat is currently open in the browser.
+
+:material-arrow-right: **Settings** -> **Provider Behavior** -> **DeepSeek** -> **Continue Existing Chat**
+
+!!! warning "Context can stack up"
+    IntenseRP already formats the full incoming message context into each prompt. If you continue an existing DeepSeek thread, DeepSeek also keeps its own browser-side chat history, so the model may see overlapping context.
+
+!!! note "Auto-deletion is disabled"
+    **Delete Chat After Reply** is skipped while this mode is active because deleting the chat would conflict with continuing it.
+
+---
+
 ## :material-delete-clock-outline: Delete Chat After Reply
 
 If you want DeepSeek's own chat list to stay cleaner, IntenseRP can delete the completed DeepSeek chat after a successful reply finishes.
@@ -153,7 +167,7 @@ If you want DeepSeek's own chat list to stay cleaner, IntenseRP can delete the c
     This adds extra cleanup work after each request, so it can slow requests down quite a bit.
 
 !!! note "No chat reuse here"
-    This does **not** work together with **Reuse Matching Chat** or **Search Older Matching Chats**.
+    This does **not** work together with **Reuse Matching Chat**, **Search Older Matching Chats**, or **Continue Existing Chat**.
 
     If you enable auto-deletion, IntenseRP has to throw the chat away on purpose, so there is nothing left to regenerate later.
 
@@ -193,6 +207,7 @@ All macros are stripped from the message before sending it to DeepSeek.
 | **First Chunk Timeout** | Seconds to wait for the response stream to start | 45 |
 | **Anti-Censorship** | Hides refusal messages | Off |
 | **Reuse Matching Chat** | Regenerates on duplicate prompts | Off |
+| **Continue Existing Chat** | Sends into the currently open DeepSeek chat | Off |
 | **Delete Chat After Reply** | Deletes the completed DeepSeek chat after a successful reply | Off |
 
 ---

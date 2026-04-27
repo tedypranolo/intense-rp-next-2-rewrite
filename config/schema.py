@@ -385,15 +385,27 @@ SCHEMA = [
                 docs_anchor="clean-regeneration",
             ),
             SettingField(
+                key="continue_existing_chat",
+                label="Continue Existing Chat",
+                type=SettingType.BOOLEAN,
+                default=False,
+                tooltip=(
+                    "Send DeepSeek prompts into the currently open browser chat instead of clicking New Chat first."
+                ),
+                depends="deepseek_behavior.auto_delete_chats!=true",
+                docs_path=DOCS_DEEPSEEK,
+                docs_anchor="continue-existing-chat",
+            ),
+            SettingField(
                 key="auto_delete_chats",
                 label="Delete Chat After Reply",
                 type=SettingType.BOOLEAN,
                 default=False,
                 tooltip=(
                     "Delete the provider chat after a successful reply finishes. "
-                    "This cannot be used together with Reuse Matching Chat."
+                    "This cannot be used together with Reuse Matching Chat or Continue Existing Chat."
                 ),
-                depends="deepseek_behavior.clean_regeneration!=true",
+                depends="deepseek_behavior.clean_regeneration!=true&&deepseek_behavior.continue_existing_chat!=true",
                 docs_path=DOCS_CHAT_AUTO_DELETE,
                 docs_anchor="delete-chat-after-reply",
             ),
@@ -2324,7 +2336,7 @@ PROVIDER_BEHAVIOR_GROUPS = {
     "deepseek_behavior": [
         {"title": "Core", "icon": "settings.svg", "fields": ["enable_deepthink", "send_deepthink", "enable_search"]},
         {"title": "Uploads", "icon": "upload.svg", "fields": ["send_as_text_file", "file_upload_timeout"]},
-        {"title": "Retry and Reuse", "icon": "rotate-ccw.svg", "fields": ["clean_regeneration", "auto_delete_chats", "auto_delete_chats_warning", "multi_slot_cache", "first_chunk_timeout"]},
+        {"title": "Retry and Reuse", "icon": "rotate-ccw.svg", "fields": ["clean_regeneration", "continue_existing_chat", "auto_delete_chats", "auto_delete_chats_warning", "multi_slot_cache", "first_chunk_timeout"]},
         {"title": "Filtering", "icon": "shield-ban.svg", "fields": ["anti_censorship"]},
     ],
     "glm_behavior": [

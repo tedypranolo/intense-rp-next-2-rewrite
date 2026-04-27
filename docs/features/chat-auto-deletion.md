@@ -52,7 +52,7 @@ So that providers don't give us a broken session, IntenseRP creates a new chat r
 
 ## :material-link-off: On compatibility
 
-This feature does **not** work together with **Reuse Matching Chat** or **Search Older Matching Chats**.
+This feature does **not** work together with **Reuse Matching Chat**, **Search Older Matching Chats**, or DeepSeek's **Continue Existing Chat**.
 
 That's not a bug, it's by design. Those features rely on old chats sticking around so IntenseRP can jump back to them, but auto-deletion does the opposite on purpose. So if you turn on auto-deletion, the reuse/search toggles get disabled and vice versa.
 
