@@ -5,11 +5,13 @@ import secrets
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
@@ -20,8 +22,11 @@ from PySide6.QtWidgets import (
 )
 
 from api import ChatCompletionRequest, Message
+from storage.chat_history_store import ChatHistoryStore
 from ui.core.brand import BrandColors
 from ui.core.icons import IconType, IconUtils
+from ui.niche.chat_history_dialog import ChatHistoryDialog
+from utils.saved_prompts import find_prompt, get_saved_prompts
 from utils.logger import Logger
 
 
@@ -95,6 +100,8 @@ class ChatWindow(QMainWindow):
         self._assistant_thinking = ""
         self._assistant_rendered = False
         self._stream_had_error = False
+        self.history_store = ChatHistoryStore(self.config_manager.config_dir)
+        self.history_dialog = None
 
         self.setWindowTitle("Chat")
         self.resize(920, 720)
@@ -120,6 +127,16 @@ class ChatWindow(QMainWindow):
         IconUtils.apply_icon(self.attach_button, IconType.PLUS, BrandColors.TEXT_PRIMARY)
         self.attach_button.clicked.connect(self._on_attach_current)
         toolbar.addWidget(self.attach_button)
+
+        self.prompts_button = QPushButton("Prompts")
+        IconUtils.apply_icon(self.prompts_button, IconType.PLUS, BrandColors.TEXT_PRIMARY)
+        self.prompts_button.clicked.connect(self._show_prompts_menu)
+        toolbar.addWidget(self.prompts_button)
+
+        self.history_button = QPushButton("History")
+        IconUtils.apply_icon(self.history_button, "clock.svg", BrandColors.TEXT_PRIMARY)
+        self.history_button.clicked.connect(self._open_history)
+        toolbar.addWidget(self.history_button)
 
         self.new_thread_button = QPushButton("New Thread")
         IconUtils.apply_icon(self.new_thread_button, IconType.PLUS, BrandColors.TEXT_PRIMARY)
@@ -149,7 +166,7 @@ class ChatWindow(QMainWindow):
 
         self.input_box = QPlainTextEdit()
         self.input_box.setPlaceholderText("Message")
-        self.input_box.setMaximumHeight(110)
+        self.input_box.setMinimumHeight(90)
         input_row.addWidget(self.input_box, 1)
 
         button_col = QVBoxLayout()
@@ -169,6 +186,11 @@ class ChatWindow(QMainWindow):
         self.status_label = QLabel("")
         layout.addWidget(self.status_label)
         self.setCentralWidget(root)
+
+        self.send_shortcut_return = QShortcut(QKeySequence("Ctrl+Return"), self.input_box)
+        self.send_shortcut_return.activated.connect(self._on_send_clicked)
+        self.send_shortcut_enter = QShortcut(QKeySequence("Ctrl+Enter"), self.input_box)
+        self.send_shortcut_enter.activated.connect(self._on_send_clicked)
 
     def set_runtime_api(self, runtime_api) -> None:
         self.runtime_api = runtime_api
@@ -233,6 +255,77 @@ class ChatWindow(QMainWindow):
         self.transcript.clear()
         self.thinking.clear()
         self.status_label.setText("Started a new in-app thread.")
+        self.history_store.ensure_session(
+            self.session_id,
+            title="New Chat",
+            source="local_chat_window",
+            model=self.model_input.text().strip() or None,
+        )
+
+    def fill_prompt(self, prompt_text: str) -> None:
+        text = str(prompt_text or "")
+        if not text:
+            return
+        current = self.input_box.toPlainText()
+        if current.strip():
+            self.input_box.setPlainText(f"{current.rstrip()}\n\n{text}")
+        else:
+            self.input_box.setPlainText(text)
+        self.input_box.setFocus()
+
+    def send_prompt_text(self, prompt_text: str) -> None:
+        self.fill_prompt(prompt_text)
+        self._on_send_clicked()
+
+    def send_saved_prompt(self, prompt_id: str) -> bool:
+        prompt = find_prompt(self.config_manager, prompt_id)
+        if not prompt:
+            return False
+        self.send_prompt_text(str(prompt.get("text") or ""))
+        return True
+
+    def _show_prompts_menu(self) -> None:
+        menu = QMenu(self)
+        prompts = get_saved_prompts(self.config_manager)
+        if not prompts:
+            action = menu.addAction("No saved prompts")
+            action.setEnabled(False)
+        for prompt in prompts:
+            action = menu.addAction(str(prompt.get("name") or "Untitled Prompt"))
+            action.triggered.connect(lambda _checked=False, p=prompt: self.fill_prompt(str(p.get("text") or "")))
+        menu.exec(self.prompts_button.mapToGlobal(self.prompts_button.rect().bottomLeft()))
+
+    def _open_history(self) -> None:
+        if self.history_dialog and self.history_dialog.isVisible():
+            self.history_dialog.activateWindow()
+            self.history_dialog.raise_()
+            return
+        self.history_dialog = ChatHistoryDialog(self.history_store, parent=self, fork_callback=self._fork_history_session)
+        self.history_dialog.finished.connect(lambda *_args: setattr(self, "history_dialog", None))
+        self.history_dialog.open()
+
+    def _fork_history_session(self, source_session_id: str, through_seq: int | None) -> None:
+        messages = self.history_store.get_messages(source_session_id)
+        if through_seq is not None:
+            messages = [item for item in messages if int(item.get("seq") or 0) <= through_seq]
+        if not messages:
+            return
+
+        self.new_thread()
+        self.thread_started = False
+        for item in messages:
+            role = str(item.get("role") or "")
+            content = str(item.get("content_text") or "")
+            if role in {"system", "user", "assistant"}:
+                self.messages.append({"role": role, "content": content})
+                self.history_store.append_message(
+                    self.session_id,
+                    role,
+                    content,
+                    thinking=str(item.get("thinking_text") or "") or None,
+                )
+        self._render_messages()
+        self.status_label.setText("Forked history into a new local thread.")
 
     async def _send_current_message(self) -> None:
         if self.runtime_api is None:
@@ -246,6 +339,14 @@ class ChatWindow(QMainWindow):
 
         self.input_box.clear()
         self.messages.append({"role": "user", "content": user_text})
+        title = user_text.splitlines()[0][:80] or "New Chat"
+        self.history_store.ensure_session(
+            self.session_id,
+            title=title,
+            source="local_chat_window",
+            model=self.model_input.text().strip() or None,
+        )
+        self.history_store.append_message(self.session_id, "user", user_text)
         self._append_transcript("You", user_text)
         self._assistant_answer = ""
         self._assistant_thinking = ""
@@ -304,6 +405,12 @@ class ChatWindow(QMainWindow):
 
         if self._assistant_answer:
             self.messages.append({"role": "assistant", "content": self._assistant_answer})
+            self.history_store.append_message(
+                self.session_id,
+                "assistant",
+                self._assistant_answer,
+                thinking=self._assistant_thinking or None,
+            )
         if not self._stream_had_error:
             self.thread_started = True
             self.status_label.setText("Ready")
@@ -357,11 +464,15 @@ class ChatWindow(QMainWindow):
 
     def _render_assistant_progress(self) -> None:
         self._assistant_rendered = True
+        self._render_messages(extra_assistant=self._assistant_answer)
+
+    def _render_messages(self, extra_assistant: str | None = None) -> None:
         plain = []
         for item in self.messages:
             speaker = "You" if item.get("role") == "user" else "Assistant"
             plain.append((speaker, item.get("content") or ""))
-        plain.append(("Assistant", self._assistant_answer))
+        if extra_assistant is not None:
+            plain.append(("Assistant", extra_assistant))
         self.transcript.clear()
         for speaker, text in plain:
             self._append_transcript(speaker, text)

@@ -31,6 +31,7 @@ from ui.widgets.marshmallow_dropdown import MarshmallowDropdown, MarshmallowOpti
 from ui.widgets.redirect_card import RedirectCard
 from ui.widgets.smooth_scroll_area import SmoothScrollArea
 from ui.ece.credential_manager_dialog import CredentialManagerDialog
+from ui.niche.saved_prompts_dialog import SavedPromptsDialog
 from ui.core.icons import IconUtils, IconType
 from ui.core.animation_settings import animations_disabled
 from ui.niche.update_available_dialog import UpdateAvailableDialog, UpdateAvailableInfo
@@ -1312,6 +1313,8 @@ class SettingsWindow(QMainWindow):
                 widget.clicked.connect(self._clear_all_persistent_profiles)
             elif field.action == "check_for_updates":
                 widget.clicked.connect(self._check_for_updates)
+            elif field.action == "manage_saved_prompts":
+                widget.clicked.connect(self._open_saved_prompts)
         
         if widget:
             full_key = f"{category_key}.{field.key}"
@@ -4631,6 +4634,25 @@ class SettingsWindow(QMainWindow):
         def _clear_ref(*_args) -> None:
             if getattr(self, "_credential_manager_dialog", None) is dialog:
                 self._credential_manager_dialog = None
+
+        dialog.finished.connect(_clear_ref)
+        dialog.open()
+
+    def _open_saved_prompts(self) -> None:
+        existing = getattr(self, "_saved_prompts_dialog", None)
+        if existing and existing.isVisible():
+            existing.activateWindow()
+            existing.raise_()
+            return
+
+        dialog = SavedPromptsDialog(self.config_manager, parent=self)
+        self._saved_prompts_dialog = dialog
+
+        def _clear_ref(result: int) -> None:
+            if result == QDialog.Accepted:
+                self.settings_saved.emit({"chevron_dropdown"})
+            if getattr(self, "_saved_prompts_dialog", None) is dialog:
+                self._saved_prompts_dialog = None
 
         dialog.finished.connect(_clear_ref)
         dialog.open()

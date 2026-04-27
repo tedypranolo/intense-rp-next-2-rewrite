@@ -41,6 +41,7 @@ from ui.niche.update_installed_dialog import UpdateInstalledDialog, UpdateInstal
 from drivers.parallel_manager import ParallelDriversManager
 from utils.logger import Logger, LogLevel, LEVEL_NAME_MAP
 from utils.news_state import NEWS_DOCS_URL, has_unviewed_news, mark_latest_news_viewed
+from utils.saved_prompts import find_prompt, get_starting_prompts
 from utils.providers_in_parallel import (
     get_current_provider,
     get_parallel_selected_providers,
@@ -598,6 +599,7 @@ class MainWindow(QMainWindow):
         self._console_log_level = LogLevel.DEBUG
         self._mini_console_log_level = LogLevel.SUCCESS
         self._news_unread = False
+        self._pending_start_prompt_id = None
 
         self._settings_button_loading_timeout = QTimer(self)
         self._settings_button_loading_timeout.setSingleShot(True)
@@ -656,6 +658,7 @@ class MainWindow(QMainWindow):
         self._refresh_news_state()
         self._sync_news_button()
         self._sync_hotswap_button()
+        self._refresh_chevron_menu()
         self._maybe_show_welcome_window()
 
         app = QApplication.instance()
@@ -2183,6 +2186,7 @@ class MainWindow(QMainWindow):
         self.chat_window.show()
         self.chat_window.raise_()
         self.chat_window.activateWindow()
+        return self.chat_window
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2235,7 +2239,7 @@ class MainWindow(QMainWindow):
             self.console_window.apply_settings()
 
         # Refresh affected UI components
-        if "chevron_dropdown" in affected and self.start_button.text() == "Stop":
+        if "chevron_dropdown" in affected:
             self._refresh_chevron_menu()
         elif self._loadouts_feature_enabled() and self.start_button.text() == "Stop":
             self._refresh_chevron_menu()
@@ -2269,6 +2273,21 @@ class MainWindow(QMainWindow):
         menu = self.start_button.menu
         menu.clear()
 
+        if self.start_button.text() == "Start":
+            normal_action = menu.addAction("Start normally")
+            normal_action.triggered.connect(self.on_start_clicked)
+
+            prompts = get_starting_prompts(self.config_manager)
+            if prompts:
+                menu.addSeparator()
+                for prompt in prompts:
+                    action = menu.addAction(str(prompt.get("name") or "Untitled Prompt"))
+                    action.triggered.connect(
+                        lambda _checked=False, prompt_id=str(prompt.get("id") or ""): self.start_with_prompt(prompt_id)
+                    )
+            self.start_button.set_chevron_visible(bool(prompts))
+            return
+
         restart_action = menu.addAction("Restart")
         restart_action.triggered.connect(self._on_restart_services)
 
@@ -2287,6 +2306,11 @@ class MainWindow(QMainWindow):
         if (hotswap_mode or "Stop Menu") == "Stop Menu":
             hotswap_action = menu.addAction("Hotswap")
             hotswap_action.triggered.connect(self._on_hotswap)
+        self.start_button.set_chevron_visible(True)
+
+    def start_with_prompt(self, prompt_id: str) -> None:
+        self._pending_start_prompt_id = str(prompt_id or "").strip() or None
+        self.on_start_clicked()
 
     def _on_restart_services(self):
         asyncio.create_task(self._restart_services_impl())
@@ -3072,6 +3096,7 @@ class MainWindow(QMainWindow):
                 self.start_button.apply_icon(IconType.START, BrandColors.TEXT_PRIMARY)
                 self.start_button.setEnabled(True)
                 self.start_button.set_chevron_visible(False)
+                self._pending_start_prompt_id = None
                 self._sync_hotswap_button()
                 self._update_tray_menu_state()
                 return
@@ -3086,6 +3111,7 @@ class MainWindow(QMainWindow):
                 self.start_button.apply_icon(IconType.START, BrandColors.TEXT_PRIMARY)
                 self.start_button.setEnabled(True)
                 self.start_button.set_chevron_visible(False)
+                self._pending_start_prompt_id = None
                 self._sync_hotswap_button()
                 self._update_tray_menu_state()
                 self._update_status("Loadouts validation failed", "error")
@@ -3115,6 +3141,7 @@ class MainWindow(QMainWindow):
             # Optional provider UI language check (provider-specific enforcement; safe to no-op)
             # If the user cancels, stop startup gracefully
             if not await self._ensure_runtime_ui_languages_are_compatible():
+                self._pending_start_prompt_id = None
                 await self.stop_services()
                 return
 
@@ -3177,6 +3204,7 @@ class MainWindow(QMainWindow):
             self._refresh_chevron_menu()
             self._sync_hotswap_button()
             self._update_tray_menu_state()
+            self._send_pending_start_prompt_after_start()
 
         except Exception as e:
             self._update_status(f"Error: {e}", "error")
@@ -3189,8 +3217,35 @@ class MainWindow(QMainWindow):
             self.start_button.apply_icon(IconType.START, BrandColors.TEXT_PRIMARY)
             self.start_button.setEnabled(True)
             self.start_button.set_chevron_visible(False)
+            self._pending_start_prompt_id = None
             self._sync_hotswap_button()
             self._update_tray_menu_state()
+
+    def _send_pending_start_prompt_after_start(self) -> None:
+        prompt_id = self._pending_start_prompt_id
+        self._pending_start_prompt_id = None
+        if not prompt_id:
+            return
+        prompt = find_prompt(self.config_manager, prompt_id)
+        if not prompt:
+            Logger.warning("Selected starting prompt no longer exists.")
+            return
+
+        delay_ms = 500
+        try:
+            behavior_key = get_behavior_category_for_provider(get_current_provider(self.config_manager))
+            delay_ms = int(self.config_manager.get_setting(behavior_key, "post_action_delay") or delay_ms)
+        except Exception:
+            pass
+
+        def send_prompt() -> None:
+            try:
+                chat_window = self.open_chat_window()
+                chat_window.send_prompt_text(str(prompt.get("text") or ""))
+            except Exception as exc:
+                Logger.warning(f"Starting prompt send failed: {exc}")
+
+        QTimer.singleShot(max(0, delay_ms), send_prompt)
 
     async def _ensure_runtime_ui_languages_are_compatible(self) -> bool:
         runtime_drivers = self._iter_runtime_drivers()
@@ -3367,6 +3422,7 @@ class MainWindow(QMainWindow):
                 self.start_button.apply_icon(IconType.START, BrandColors.TEXT_PRIMARY)
                 self.start_button.setEnabled(True)
                 self.start_button.set_chevron_visible(False)
+                self._refresh_chevron_menu()
                 self._sync_hotswap_button()
             if had_warnings:
                 Logger.warning("Services stopped with warnings.")

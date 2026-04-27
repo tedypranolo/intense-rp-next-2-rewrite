@@ -1849,6 +1849,28 @@ SCHEMA = [
                 docs_path=DOCS_HOTSWAPS,
                 docs_anchor="hotswap-experience",
             ),
+            SettingField(
+                key="manage_saved_prompts",
+                label="Saved Prompts",
+                type=SettingType.BUTTON,
+                default="Manage",
+                action="manage_saved_prompts",
+                tooltip="Create prompt snippets and choose which ones appear in the Start menu.",
+                affects=["chevron_dropdown"],
+            ),
+        ],
+    ),
+    SettingCategory(
+        name="Chat Prompts",
+        key="chat_prompts",
+        fields=[
+            SettingField(
+                key="saved_prompts",
+                label="Saved Prompts Data",
+                type=SettingType.STRING,
+                default=[],
+                tooltip=None,
+            ),
         ],
     ),
     SettingCategory(
@@ -2233,6 +2255,7 @@ SETTINGS_CARDS = {
             ("system_settings", "show_request_queue_preview"),
             ("experimental", "changelog_button"),
             ("application_settings", "hotswap_experience"),
+            ("application_settings", "manage_saved_prompts"),
         ],
     ),
     "updates": SettingCard(
