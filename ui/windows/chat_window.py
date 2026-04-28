@@ -308,6 +308,8 @@ class ChatWindow(QMainWindow):
         self.transcript.setLayoutMode(QListView.LayoutMode.Batched)
         self.transcript.setResizeMode(QListView.ResizeMode.Adjust)
         self.transcript.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.transcript.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.transcript.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.transcript.setMouseTracking(True)
         self.transcript.viewport().setMouseTracking(True)
         self.transcript.viewport().installEventFilter(self)
